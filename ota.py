@@ -7,13 +7,20 @@ SHA-256 校验 → 备份 → 替换 → 失败回滚。署名：JOVQO。
 - apply_update 未经 confirmed=True 一律拒绝，不下载、不动文件；
 - 校验不过删除下载文件、绝不替换；替换前备份（.bak-ota-<时间>），失败回滚；
 - 仓库无 Release（404）如实返回 no_release，不编造、不静默吞掉；
-- 国内镜像 fallback：直连 GitHub 失败（网络错误/超时/403/429/5xx/404/
-  坏响应）时依次试 gh-proxy.com → gh-proxy.org → ghfast.top 前缀镜像
-  （仅 github.com / api.github.com 的 URL 加前缀，其它 URL 只直连），
-  不开 VPN 也能检查/下载；镜像只是传输通道，校验标准不放松；
-- Release 资产 digest（sha256:<hex>，GitHub 提供，如有）与 .sha256
-  文件内容、下载文件三者必须一致，任一不一致拒绝并删文件；无 digest
-  时仍必须有同名 .sha256 且校验通过，无校验文件拒绝；
+- 检查更新不用 GitHub REST API（未认证限流会返回 403）：先直连
+  releases/latest 且不跟随重定向，从 Location 拿最新 tag；直连失败
+  依次试 gh-proxy.com → gh-proxy.org → ghfast.top 前缀镜像的
+  releases.atom（镜像对 latest 页的重定向失效，不能用镜像拼
+  latest 页），最后直连 atom 兜底；任一成功即用，全部失败返回
+  error 并带逐源摘要，全部 404 如实返回 no_release；
+- 下载环节走直连 → 同三镜像前缀链（仅 github.com 的 https URL 加
+  前缀，其它 URL 只直连），不开 VPN 也能检查/下载；镜像只是传输
+  通道，校验标准不放松；
+- 资产名固定（CI 命名规则 jovqo-pc-doctor-windows-v<版本>.exe），按 tag 拼 download 与
+  同名 .sha256 URL；无 API digest，expected_sha256 置空，.sha256
+  校验仍强制，无校验文件/校验不一致一律拒绝并删文件（本地 dummy
+  注入的旧 JSON 路径若带 digest，仍与 .sha256 文件、下载文件
+  三方比对）；
 - 不静默安装：确认弹窗由 UI 负责，确认结果以 confirmed 参数传入本模块。
 
 进度回调（2026-12-23 进度条标准）：
@@ -33,6 +40,7 @@ SHA-256 校验 → 备份 → 替换 → 失败回滚。署名：JOVQO。
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import shutil
@@ -41,13 +49,17 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
 REPO = "K-Aviqo/jovqo-pc-doctor"
-RELEASES_API = f"https://api.github.com/repos/{REPO}/releases/latest"
-_UA = {"User-Agent": "JOVQO-PCDoctor-OTA", "Accept": "application/vnd.github+json"}
+RELEASES_LATEST_URL = f"https://github.com/{REPO}/releases/latest"
+RELEASES_ATOM_URL = f"https://github.com/{REPO}/releases.atom"
+_ASSET_NAME_TEMPLATE = "jovqo-pc-doctor-windows-v{version}.exe"  # CI 固定资产名
+_UA = {"User-Agent": "JOVQO-PCDoctor-OTA",
+       "Accept": "text/html,application/atom+xml,*/*"}
 _DOWNLOAD_NAME = "JOVQO-PCDoctor-update.exe"  # 下载落盘文件名
 _SCRIPT_NAME = "jovqo-pcdoctor-ota-updater.bat"
 _CHUNK = 256 * 1024          # 分块大小：进度粒度与开销的折中
@@ -55,7 +67,7 @@ _EMIT_INTERVAL = 0.1         # 下载进度回调最小间隔（秒），首/末
 # 国内镜像 fallback 前缀（拼在完整 GitHub URL 前面；顺序即尝试顺序）
 MIRROR_PREFIXES = ("https://gh-proxy.com/", "https://gh-proxy.org/",
                    "https://ghfast.top/")
-_GITHUB_HOSTS = frozenset({"github.com", "api.github.com"})
+_GITHUB_HOSTS = frozenset({"github.com"})
 _CHECK_DIRECT_TIMEOUT = 8.0   # 检查更新直连短超时，超时即换镜像
 _SHA_FETCH_TIMEOUT = 15.0     # .sha256 小文件单来源超时
 _DOWNLOAD_STALL_TIMEOUT = 30.0  # 下载单来源无数据超时（非总时长），超时换源
@@ -70,7 +82,7 @@ class UpdateInfo:
     download_url: str
     sha256_url: str
     notes: str = ""
-    expected_sha256: str = ""  # Release 资产 digest 的 hex（无 digest 为空）
+    expected_sha256: str = ""  # 生产路径为空（无 API digest）；dummy JSON 带 digest 时为其 hex
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -117,8 +129,8 @@ def is_newer(remote: str, current: str) -> bool:
     return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
 
 def _source_urls(url: str) -> list[tuple[str, str]]:
-    """来源链：[(来源名, URL)]，直连 → 各镜像前缀。只给 github.com /
-    api.github.com 的 https URL 加镜像前缀，其它 URL 只直连（本地 dummy
+    """来源链：[(来源名, URL)]，直连 → 各镜像前缀。只给 github.com
+    的 https URL 加镜像前缀，其它 URL 只直连（本地 dummy
     测试注入的地址不受影响，也不会把任意 URL 送去镜像）。"""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if host not in _GITHUB_HOSTS or not url.lower().startswith("https://"):
@@ -132,6 +144,24 @@ def _open_url(url: str, timeout: float):
     """统一出口（dummy 测试可注入假传输层）。"""
     req = urllib.request.Request(url, headers=_UA)
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """不跟随重定向：301/302/303/307/308 原样返回响应，由调用方读
+    status 与 Location 头（urllib 默认跟随，拿不到中间的 tag）。"""
+
+    def _capture(self, req, fp, code, msg, headers):
+        return fp
+
+    http_error_301 = http_error_302 = http_error_303 = _capture
+    http_error_307 = http_error_308 = _capture
+
+
+def _open_url_no_redirect(url: str, timeout: float):
+    """不跟随重定向的统一出口（dummy 测试可注入假传输层）。"""
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    req = urllib.request.Request(url, headers=_UA)
+    return opener.open(req, timeout=timeout)
 
 
 class _BadPayload(Exception):
@@ -163,7 +193,7 @@ def _failure_kind(e: Exception) -> str:
 def _fetch_validated(url: str, timeout: float, validate, cancel_event=None,
                      direct_timeout: float | None = None,
                      max_bytes: int = 4 << 20):
-    """沿来源链抓小文件（API JSON / .sha256）并用 validate(bytes) 校验内容；
+    """沿来源链抓小文件（.sha256 / dummy JSON）并用 validate(bytes) 校验内容；
     网络错误/超时/HTTP 错误/内容不合格都换下一个来源。成功返回
     (validate 结果, 成功来源名, 此前失败摘要)；全部失败抛 _FetchFailed，
     取消抛 _Cancelled。"""
@@ -192,6 +222,123 @@ def _pick_exe_name(assets: dict) -> str:
     exes = [n for n in assets if n.lower().endswith(".exe")]
     return next((n for n in exes if "windows" in n.lower()),
                 exes[0] if exes else "")
+
+
+def _version_from_tag(tag: str) -> str:
+    """tag（v4.2.4 / 4.2.4）→ 纯数字版本串；格式不对返回空串。"""
+    m = re.fullmatch(r"v?(\d+(?:\.\d+)*)", (tag or "").strip())
+    return m.group(1) if m else ""
+
+
+def _tag_from_location(location: str) -> str:
+    """从 .../releases/tag/vX.Y.Z 形式的 URL 里提取版本；无则空串。"""
+    m = re.search(r"/releases/tag/([^/?#]+)", location or "")
+    if not m:
+        return ""
+    return _version_from_tag(urllib.parse.unquote(m.group(1)))
+
+
+def _strip_html(text: str) -> str:
+    """atom content 是 HTML 转义的发布说明：去标签、块级元素换行、去空行。"""
+    text = html.unescape(text or "")
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|li|h[1-6]|div|tr)>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    lines = [ln.strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def parse_atom_latest(raw: bytes) -> tuple[str, str, str]:
+    """解析 releases.atom 首个 entry，返回 (version, title, notes)。
+    notes 为 content 去标签后截断 2000 字（content 空则用 title）。
+    无 entry 抛 _BadPayload(no_entries)，坏 XML / 无 tag 抛 bad_atom，
+    调用方换下一个来源。"""
+    try:
+        root = ET.fromstring(raw)
+    except Exception:
+        raise _BadPayload("bad_atom")
+    entry = next((el for el in root.iter()
+                  if el.tag.rsplit("}", 1)[-1] == "entry"), None)
+    if entry is None:
+        raise _BadPayload("no_entries")
+    version = title = notes = ""
+    for child in entry:
+        name = child.tag.rsplit("}", 1)[-1]
+        if name == "link" and not version:
+            version = _tag_from_location(child.get("href") or "")
+        elif name == "title":
+            title = (child.text or "").strip()
+        elif name == "content":
+            notes = _strip_html(child.text or "")[:2000]
+        elif name == "id" and not version:
+            m = re.search(r"/v(\d+(?:\.\d+)*)$", (child.text or "").strip())
+            if m:
+                version = m.group(1)
+    if not version:
+        raise _BadPayload("bad_atom")
+    return version, title, notes or title
+
+
+def _asset_urls(version: str) -> tuple[str, str]:
+    """按 CI 固定资产名拼 (download_url, sha256_url)。"""
+    name = _ASSET_NAME_TEMPLATE.format(version=version)
+    url = f"https://github.com/{REPO}/releases/download/v{version}/{name}"
+    return url, url + ".sha256"
+
+
+def _fetch_latest_tag(timeout: float, cancel_event=None):
+    """拿最新 tag，顺序：(a) 直连 releases/latest 不跟随重定向解析
+    Location；(b) 三镜像前缀拼 releases.atom 解析首个 entry；
+    (c) 直连 atom 兜底。任一成功返回 (version, notes, source, 此前
+    失败摘要)；全部失败抛 _FetchFailed（逐源摘要），取消抛 _Cancelled。
+    直连两处都用短超时（8 秒），超时即换源。"""
+    plan = [("direct-redirect", "direct", "redirect", RELEASES_LATEST_URL,
+             min(timeout, _CHECK_DIRECT_TIMEOUT))]
+    plan += [(urllib.parse.urlparse(p).hostname or p,
+              urllib.parse.urlparse(p).hostname or p, "atom",
+              p + RELEASES_ATOM_URL, timeout) for p in MIRROR_PREFIXES]
+    plan.append(("direct-atom", "direct", "atom", RELEASES_ATOM_URL,
+                 min(timeout, _CHECK_DIRECT_TIMEOUT)))
+    failures: list[str] = []
+    for label, source, kind, url, t in plan:
+        if _is_cancelled(cancel_event):
+            raise _Cancelled
+        try:
+            if kind == "redirect":
+                try:
+                    with _open_url_no_redirect(url, t) as resp:
+                        status = (getattr(resp, "status", None)
+                                  or getattr(resp, "code", None) or 200)
+                        headers = getattr(resp, "headers", None)
+                        location = (headers.get("Location")
+                                    if headers is not None else "") or ""
+                except urllib.error.HTTPError as e:
+                    if e.code not in (301, 302, 303, 307, 308):
+                        raise
+                    location = (e.headers.get("Location")
+                                if e.headers is not None else "") or ""
+                    status = e.code
+                if status in (301, 302, 303, 307, 308):
+                    version = _tag_from_location(location)
+                    if version:
+                        return version, "", source, failures
+                    raise _BadPayload("bad_redirect")
+                if status >= 400:
+                    raise urllib.error.HTTPError(url, status, "http",
+                                                 None, None)
+                raise _BadPayload("bad_redirect")  # 200 无重定向，拿不到 tag
+            with _open_url(url, t) as resp:
+                raw = resp.read((4 << 20) + 1)
+            if len(raw) > (4 << 20):
+                raise _BadPayload("too_large")
+            version, _title, notes = parse_atom_latest(raw)
+            return version, notes, source, failures
+        except _Cancelled:
+            raise
+        except Exception as e:
+            failures.append(f"{label}:{_failure_kind(e)}")
+    raise _FetchFailed(failures)
 
 
 def parse_release_detailed(data: dict, current_version: str) -> tuple[UpdateInfo | None, str]:
@@ -239,48 +386,73 @@ def check_latest(current_version: str, timeout: float = 10.0,
                               expected_sha256}, source}
     {status: latest, version, source}    已是最新（或远端不比当前新）
     {status: no_release, detail}         全部来源 404，如实返回
-    {status: refused, reason, version, source} 有新版但资产不合格，拒绝
-    {status: error, detail}              全部来源失败，detail 带各来源摘要
-    source: 成功来源（direct / 镜像域名）。直连短超时（8 秒），网络错误/
-    超时/HTTP 403/429/5xx/404/坏响应依次换镜像，全部失败才 error。
+    {status: refused, reason, version, source} 仅 dummy JSON 注入路径：
+                                         有新版但资产不合格，拒绝
+    {status: error, detail}              全部来源失败，detail 带逐源摘要
     {status: cancelled}                  cancel_event 已置位
-    releases_api 仅供本地 dummy 测试注入，生产勿传。"""
+    生产路径不用 GitHub REST API（未认证限流 403）：直连
+    releases/latest 重定向拿 tag → 三镜像 releases.atom → 直连 atom
+    兜底（见 _fetch_latest_tag），直连短超时 8 秒；资产 URL 按 CI
+    固定资产名拼，expected_sha256 置空（.sha256 校验仍强制）。
+    source 为成功来源（direct / 镜像域名）。releases_api 仅供本地
+    dummy 测试注入，注入时走旧 JSON 解析路径，生产勿传。"""
     _emit(progress, "checking")
     if _is_cancelled(cancel_event):
         _emit(progress, "cancelled", reason="cancelled")
         return {"status": "cancelled"}
-    def _validate(raw: bytes) -> dict:
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except Exception:
-            raise _BadPayload("bad_payload")
-        if not isinstance(data, dict):
-            raise _BadPayload("bad_payload")
-        return data
+    if releases_api:
+        def _validate(raw: bytes) -> dict:
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception:
+                raise _BadPayload("bad_payload")
+            if not isinstance(data, dict):
+                raise _BadPayload("bad_payload")
+            return data
 
+        try:
+            data, source, _failures = _fetch_validated(
+                releases_api, timeout, _validate,
+                cancel_event=cancel_event,
+                direct_timeout=_CHECK_DIRECT_TIMEOUT)
+        except _Cancelled:
+            _emit(progress, "cancelled", reason="cancelled")
+            return {"status": "cancelled"}
+        except _FetchFailed as e:
+            if e.failures and all(f.endswith(":http_404")
+                                  for f in e.failures):
+                return {"status": "no_release",
+                        "detail": "HTTP 404; " + "; ".join(e.failures)}
+            _emit(progress, "failed", reason="check_failed")
+            return {"status": "error", "detail": "; ".join(e.failures)}
+        info, reason = parse_release_detailed(data, current_version)
+        version = str(data.get("tag_name") or "").lstrip("vV")
+        if info:
+            return {"status": "update", "update": info.to_dict(),
+                    "source": source}
+        if reason == "not_newer":
+            return {"status": "latest", "version": version, "source": source}
+        return {"status": "refused", "reason": reason, "version": version,
+                "source": source}
     try:
-        data, source, _failures = _fetch_validated(
-            releases_api or RELEASES_API, timeout, _validate,
-            cancel_event=cancel_event,
-            direct_timeout=_CHECK_DIRECT_TIMEOUT)
+        version, notes, source, _failures = _fetch_latest_tag(
+            timeout, cancel_event=cancel_event)
     except _Cancelled:
         _emit(progress, "cancelled", reason="cancelled")
         return {"status": "cancelled"}
     except _FetchFailed as e:
-        if e.failures and all(f.endswith(":http_404") for f in e.failures):
+        kinds = [f.rsplit(":", 1)[-1] for f in e.failures]
+        if e.failures and all(k in ("http_404", "no_entries") for k in kinds) \
+                and "http_404" in kinds:
             return {"status": "no_release",
                     "detail": "HTTP 404; " + "; ".join(e.failures)}
         _emit(progress, "failed", reason="check_failed")
         return {"status": "error", "detail": "; ".join(e.failures)}
-    info, reason = parse_release_detailed(data, current_version)
-    version = str(data.get("tag_name") or "").lstrip("vV")
-    if info:
-        return {"status": "update", "update": info.to_dict(),
-                "source": source}
-    if reason == "not_newer":
+    if not is_newer(version, current_version):
         return {"status": "latest", "version": version, "source": source}
-    return {"status": "refused", "reason": reason, "version": version,
-            "source": source}
+    download_url, sha256_url = _asset_urls(version)
+    info = UpdateInfo(version, download_url, sha256_url, notes, "")
+    return {"status": "update", "update": info.to_dict(), "source": source}
 
 
 def verify_sha256(path: Path, expected: str) -> bool:
