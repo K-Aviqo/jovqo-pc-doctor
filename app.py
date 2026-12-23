@@ -1,4 +1,4 @@
-"""JOVQO 电脑管家 v1.0.5 — 本地检测服务（零遥测，数据不出本机）。
+"""JOVQO 电脑管家 v1.0.6 — 本地检测服务（零遥测，数据不出本机）。
 Windows: PowerShell CIM 读取硬件/驱动/启动项；Linux/macOS: /proc 与系统文件尽力读取，
 读不到明示 unavailable，绝不编造。删除/重置类操作必须 confirm=true 且只碰白名单。"""
 from __future__ import annotations
@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"; DATA.mkdir(exist_ok=True)
 IS_WIN = os.name == "nt"

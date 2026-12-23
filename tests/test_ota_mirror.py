@@ -40,7 +40,7 @@ _spec.loader.exec_module(mod)
 IS_VPN = mod.REPO.endswith("jovqo-vpn")
 EXE = ("jovqo-vpn-windows-v9.9.9.exe" if IS_VPN
        else "jovqo-pc-doctor-windows-v9.9.9.exe")
-CURRENT = "4.2.8" if IS_VPN else "1.0.5"
+CURRENT = "4.2.9" if IS_VPN else "1.0.6"
 PAYLOAD = (b"JOVQO-OTA-MIRROR-" * 40_000)[:600_001]
 GOOD_SHA = hashlib.sha256(PAYLOAD).hexdigest()
 WRONG_SHA = hashlib.sha256(b"tampered").hexdigest()
@@ -57,8 +57,12 @@ MIRRORS = [M1, M2]
 MIRROR_HOSTS = ["gh-proxy.com", "gh-proxy.org"]
 _REPO_NAME = mod.REPO.split("/", 1)[1]
 MANIFEST_JSDELIVR = f"https://cdn.jsdelivr.net/gh/{mod.REPO}@main/ota.json"
-MANIFEST_PAGES = f"https://jovqo.pages.dev/ota/{_REPO_NAME}.json"
-MANIFESTS = [MANIFEST_JSDELIVR, MANIFEST_PAGES]
+# R2 manifest 首试地址（旧 pages manifest 同址，现为全字段 R2 manifest）
+R2_MANIFEST = f"https://jovqo.pages.dev/ota/{_REPO_NAME}.json"
+MANIFEST_PAGES = R2_MANIFEST
+MANIFESTS = [MANIFEST_JSDELIVR]
+R2_DL_URL = f"https://jovqo.pages.dev/ota/files/{_REPO_NAME}/9.9.9/{EXE}"
+R2_SHA_URL = R2_DL_URL + ".sha256"
 
 
 def mirror_atom_failures(exc=None):
@@ -67,8 +71,9 @@ def mirror_atom_failures(exc=None):
 
 
 def manifest_failures(exc=None):
+    # R2 manifest + jsDelivr 兜底 manifest 全失败
     exc = exc or urllib.error.URLError("blocked")
-    return {u: exc for u in MANIFESTS}
+    return {u: exc for u in [R2_MANIFEST] + MANIFESTS}
 
 
 def release_json(digest: bool = True) -> bytes:
@@ -217,9 +222,10 @@ def test_redirect_latest_tag():
         assert check["update"]["expected_sha256"] == "", check
         assert check["update"]["download_url"] == REAL_DL_URL, check
         assert check["update"]["sha256_url"] == REAL_SHA_URL, check
-        # 顺序：两镜像 atom（每源 8 秒）→ 两 manifest（每源 5 秒）
-        # → 直连重定向（3 秒）
-        assert net.calls == [(m + ATOM_URL, 8.0) for m in MIRRORS] + \
+        # 顺序：R2 manifest（5 秒）→ 两镜像 atom（每源 8 秒）→
+        # jsDelivr manifest（5 秒）→ 直连重定向（3 秒）
+        assert net.calls == [(R2_MANIFEST, 5.0)] + \
+            [(m + ATOM_URL, 8.0) for m in MIRRORS] + \
             [(u, 5.0) for u in MANIFESTS] + [(LATEST_URL, 3.0)], net.calls
         assert net.unexpected == [], net.unexpected
     # 已是最新版
@@ -256,13 +262,16 @@ def test_atom_parse_and_asset_urls():
 
 
 def test_mirror_atom_first_and_direct_atom_fallback():
-    # 第一个镜像 atom 成功即用，根本不碰直连
-    with fake_net({M1 + ATOM_URL: atom_xml()}) as net:
+    # R2 manifest 失败后第一个镜像 atom 成功即用，根本不碰直连
+    routes = {R2_MANIFEST: urllib.error.URLError("blocked"),
+              M1 + ATOM_URL: atom_xml()}
+    with fake_net(routes) as net:
         check = mod.check_latest(CURRENT)
         assert check["status"] == "update", check
         assert check["source"] == "gh-proxy.com", check
         assert check["update"]["notes"] == "dummy notes", check
-        assert net.calls == [(M1 + ATOM_URL, 8.0)], net.calls
+        assert net.calls == [(R2_MANIFEST, 5.0), (M1 + ATOM_URL, 8.0)], \
+            net.calls
     # 镜像+manifest 全失败 + 直连 latest 返回 200 无重定向（拿不到
     # tag）→ 直连 atom 最后兜底（3 秒）
     routes = {**mirror_atom_failures(), **manifest_failures(),
@@ -279,6 +288,9 @@ def test_mirror_atom_first_and_direct_atom_fallback():
 
 def test_mirror_first_check_download_verify():
     routes = {
+        R2_MANIFEST: urllib.error.URLError("blocked"),
+        R2_SHA_URL: urllib.error.URLError("blocked"),
+        R2_DL_URL: urllib.error.URLError("blocked"),
         M1 + ATOM_URL: atom_xml(content="<p>mirror notes</p>"),
         M1 + REAL_SHA_URL: f"{GOOD_SHA}  {EXE}\n".encode(),
         M1 + REAL_DL_URL: (PAYLOAD, 300_000),   # 第一镜像下载中途中断
@@ -293,7 +305,8 @@ def test_mirror_first_check_download_verify():
         assert check["update"]["notes"] == "mirror notes", check
         assert check["update"]["download_url"] == REAL_DL_URL, check
         assert check["update"]["sha256_url"] == REAL_SHA_URL, check
-        assert net.calls == [(M1 + ATOM_URL, 8.0)], net.calls
+        assert net.calls == [(R2_MANIFEST, 5.0), (M1 + ATOM_URL, 8.0)], \
+            net.calls
         info = mod.UpdateInfo(**check["update"])
         events = []
         result = mod.apply_update(info, target, CURRENT, confirmed=True,
@@ -303,9 +316,10 @@ def test_mirror_first_check_download_verify():
         assert target.read_bytes() == PAYLOAD
         assert Path(result["backup"]).read_bytes() == b"OLD-VERSION"
         assert net.unexpected == [], net.unexpected
-        # 全程没碰直连：exe 只试了第一→第二镜像
+        # 全程没碰直连：exe 先试 R2（失败）→第一→第二镜像
         exe_calls = [u for u in net.urls if u.endswith(EXE)]
-        assert exe_calls == [M1 + REAL_DL_URL, M2 + REAL_DL_URL], exe_calls
+        assert exe_calls == [R2_DL_URL, M1 + REAL_DL_URL,
+                             M2 + REAL_DL_URL], exe_calls
         assert REAL_DL_URL not in net.urls and REAL_SHA_URL not in net.urls
         # 换源时 downloaded 归零重发，最终 100%
         dl = [e["downloaded"] for e in events if e["stage"] == "downloading"]
@@ -418,17 +432,18 @@ def test_all_sources_fail_check_error_and_no_release():
     with fake_net(routes) as net:
         result = mod.check_latest(CURRENT)
         assert result["status"] == "error", result
-        for fragment in ("gh-proxy.com:URLError", "gh-proxy.org:http_500",
+        for fragment in ("r2-manifest:http_403",
+                         "gh-proxy.com:URLError", "gh-proxy.org:http_500",
                          "cdn.jsdelivr.net:TimeoutError",
-                         "jovqo.pages.dev:http_403",
                          "direct-redirect:http_403",
                          "direct-atom:URLError"):
             assert fragment in result["detail"], result
-        # 镜像在前、manifest 居中、直连两处在最后
-        assert net.urls == [m + ATOM_URL for m in MIRRORS] + MANIFESTS + \
+        # R2 在前、镜像次之、jsDelivr 居中、直连两处在最后
+        assert net.urls == [R2_MANIFEST] + \
+            [m + ATOM_URL for m in MIRRORS] + MANIFESTS + \
             [LATEST_URL, ATOM_URL], net.urls
     routes = {u: http_error(404, u) for u in (
-        [m + ATOM_URL for m in MIRRORS] + MANIFESTS +
+        [R2_MANIFEST] + [m + ATOM_URL for m in MIRRORS] + MANIFESTS +
         [LATEST_URL, ATOM_URL])}
     with fake_net(routes):
         result = mod.check_latest(CURRENT)
@@ -492,8 +507,9 @@ def test_mirror_chain_and_no_proxy_regression():
     for dead in ("gh.llkk.cc", "gh.idayer.com", "ghproxy.vip",
                  "gh" + "fast"):
         assert dead not in src, f"已删镜像不许回来: {dead}"
-    assert mod.MANIFEST_URLS == (MANIFEST_JSDELIVR, MANIFEST_PAGES), \
-        mod.MANIFEST_URLS
+    assert mod.MANIFEST_URLS == (MANIFEST_JSDELIVR,), mod.MANIFEST_URLS
+    assert mod.R2_MANIFEST_URL == R2_MANIFEST, mod.R2_MANIFEST_URL
+    assert mod.R2_OTA_BASE == "https://jovqo.pages.dev/ota"
     assert mod._CHECK_MANIFEST_TIMEOUT == 5.0
     assert src.count("ProxyHandler({})") >= 2, "两处 opener 都要禁代理"
     assert "urlopen" not in src, "默认 urlopen 会吃系统代理残留"
@@ -551,9 +567,13 @@ def test_openers_ignore_system_proxy():
 
 
 def test_manifest_fallback_check_and_download_unchanged():
-    # 镜像 atom 全失败 → jsDelivr manifest 拿版本号（5 秒），
-    # 下载 URL 按固定资产名拼 GitHub 地址，下载链不变（镜像优先）。
-    routes = {**mirror_atom_failures(),
+    # R2 manifest + 镜像 atom 全失败 → jsDelivr manifest 拿版本号
+    # （5 秒），下载 URL 按固定资产名拼 GitHub 地址，下载仍先试
+    # R2 files、失败后镜像兜底。
+    routes = {R2_MANIFEST: urllib.error.URLError("blocked"),
+              R2_SHA_URL: urllib.error.URLError("blocked"),
+              R2_DL_URL: urllib.error.URLError("blocked"),
+              **mirror_atom_failures(),
               MANIFEST_JSDELIVR: json.dumps({"version": "9.9.9"}).encode(),
               M1 + REAL_SHA_URL: f"{GOOD_SHA}  {EXE}\n".encode(),
               M1 + REAL_DL_URL: PAYLOAD}
@@ -566,9 +586,10 @@ def test_manifest_fallback_check_and_download_unchanged():
         assert check["update"]["expected_sha256"] == "", check
         assert check["update"]["download_url"] == REAL_DL_URL, check
         assert check["update"]["sha256_url"] == REAL_SHA_URL, check
-        # 顺序：两镜像 atom（8 秒）→ jsDelivr manifest（5 秒）即止，
-        # 不碰 pages.dev 与直连
-        assert net.calls == [(m + ATOM_URL, 8.0) for m in MIRRORS] + \
+        # 顺序：R2 manifest（5 秒）→ 两镜像 atom（8 秒）→ jsDelivr
+        # manifest（5 秒）即止，不碰直连
+        assert net.calls == [(R2_MANIFEST, 5.0)] + \
+            [(m + ATOM_URL, 8.0) for m in MIRRORS] + \
             [(MANIFEST_JSDELIVR, 5.0)], net.calls
         target = make_target(d)
         result = mod.apply_update(mod.UpdateInfo(**check["update"]),
@@ -583,17 +604,20 @@ def test_manifest_fallback_check_and_download_unchanged():
         check = mod.check_latest("9.9.9")
         assert check == {"status": "latest", "version": "9.9.9",
                          "source": "cdn.jsdelivr.net"}, check
-    # jsDelivr 坏内容 → 换 jovqo.pages.dev manifest（同样 5 秒）
-    routes = {**mirror_atom_failures(),
+    # R2 旧版 version-only manifest 不合格 → 镜像全失败 → jsDelivr
+    # 坏内容 → 直连重定向兜底（R2 全字段才算 R2 答案）
+    routes = {R2_MANIFEST: json.dumps({"version": "9.9.9"}).encode(),
+              **mirror_atom_failures(),
               MANIFEST_JSDELIVR: b"not json",
-              MANIFEST_PAGES: json.dumps({"version": "9.9.9"}).encode()}
+              LATEST_URL: ("redirect", TAG_URL)}
     with fake_net(routes) as net:
         check = mod.check_latest(CURRENT)
         assert check["status"] == "update", check
-        assert check["source"] == "jovqo.pages.dev", check
+        assert check["source"] == "direct", check
         assert check["update"]["download_url"] == REAL_DL_URL, check
-        assert net.calls == [(m + ATOM_URL, 8.0) for m in MIRRORS] + \
-            [(u, 5.0) for u in MANIFESTS], net.calls
+        assert net.calls == [(R2_MANIFEST, 5.0)] + \
+            [(m + ATOM_URL, 8.0) for m in MIRRORS] + \
+            [(MANIFEST_JSDELIVR, 5.0), (LATEST_URL, 3.0)], net.calls
     # manifest 解析：合法版本号通过，坏内容一律 bad_manifest 换源
     assert mod.parse_manifest_version(b'{"version": "9.9.9"}') == "9.9.9"
     for raw in (b"not json", b"{}", b'{"version": "latest"}',
@@ -619,12 +643,12 @@ def test_version():
         assert "4.2.3" not in vinfo
     else:
         app = (ROOT / "app.py").read_text(encoding="utf-8")
-        assert 'VERSION = "1.0.5"' in app
+        assert 'VERSION = "1.0.6"' in app
         html = (ROOT / "static/index.html").read_text(encoding="utf-8")
-        assert 'id="ver">1.0.5<' in html
+        assert 'id="ver">1.0.6<' in html
         yml = (ROOT / ".github/workflows/release.yml").read_text(
             encoding="utf-8")
-        assert "v1.0.5" in yml and "1.0.4" not in yml
+        assert "v1.0.6" in yml and "1.0.5" not in yml
 
 
 if __name__ == "__main__":
