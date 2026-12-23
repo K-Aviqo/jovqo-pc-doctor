@@ -7,15 +7,22 @@ SHA-256 校验 → 备份 → 替换 → 失败回滚。署名：JOVQO。
 - apply_update 未经 confirmed=True 一律拒绝，不下载、不动文件；
 - 校验不过删除下载文件、绝不替换；替换前备份（.bak-ota-<时间>），失败回滚；
 - 仓库无 Release（404）如实返回 no_release，不编造、不静默吞掉；
-- 检查更新不用 GitHub REST API（未认证限流会返回 403）：先直连
-  releases/latest 且不跟随重定向，从 Location 拿最新 tag；直连失败
-  依次试 gh-proxy.com → gh-proxy.org → ghfast.top 前缀镜像的
-  releases.atom（镜像对 latest 页的重定向失效，不能用镜像拼
-  latest 页），最后直连 atom 兜底；任一成功即用，全部失败返回
-  error 并带逐源摘要，全部 404 如实返回 no_release；
-- 下载环节走直连 → 同三镜像前缀链（仅 github.com 的 https URL 加
-  前缀，其它 URL 只直连），不开 VPN 也能检查/下载；镜像只是传输
-  通道，校验标准不放松；
+- 检查更新不用 GitHub REST API（未认证限流会返回 403）：镜像优先——
+  依次试 gh-proxy.com → gh-proxy.org 前缀镜像的 releases.atom
+  （镜像对 latest 页的重定向失效，不能用镜像拼 latest 页）；
+  镜像 atom 全失败后依次试检查兜底 manifest（jsDelivr 仓库根
+  ota.json → jovqo.pages.dev/ota/<仓库名>.json，每源 ≤5 秒，
+  只拿版本号，下载仍按固定资产名拼 GitHub URL 走原镜像/直连链）；
+  再失败才直连 releases/latest 不跟随重定向从 Location 拿 tag，
+  最后直连 atom 兜底。直连在大陆常超时拖死整条链，故直连只作
+  最后兜底且超时压到 3 秒，镜像检查每源 ≤8 秒；任一成功即用，
+  全部失败返回 error 并带逐源摘要，全部 404 如实返回 no_release；
+- 下载/.sha256 同样镜像优先、直连最后（仅 github.com 的 https URL
+  加镜像前缀，其它 URL 只直连），直连源超时 3 秒；不开 VPN 也能
+  检查/下载，镜像只是传输通道，校验标准不放松；
+- 所有请求显式禁用系统/环境代理（ProxyHandler({})）：关 VPN 后
+  Windows 系统代理常残留指向已死端口，urllib 默认吃系统代理会让
+  镜像请求一起死；OTA 一律直连所选来源，不经任何代理；
 - 资产名固定（CI 命名规则 jovqo-pc-doctor-windows-v<版本>.exe），按 tag 拼 download 与
   同名 .sha256 URL；无 API digest，expected_sha256 置空，.sha256
   校验仍强制，无校验文件/校验不一致一律拒绝并删文件（本地 dummy
@@ -64,13 +71,23 @@ _DOWNLOAD_NAME = "JOVQO-PCDoctor-update.exe"  # 下载落盘文件名
 _SCRIPT_NAME = "jovqo-pcdoctor-ota-updater.bat"
 _CHUNK = 256 * 1024          # 分块大小：进度粒度与开销的折中
 _EMIT_INTERVAL = 0.1         # 下载进度回调最小间隔（秒），首/末帧必发
-# 国内镜像 fallback 前缀（拼在完整 GitHub URL 前面；顺序即尝试顺序）
-MIRROR_PREFIXES = ("https://gh-proxy.com/", "https://gh-proxy.org/",
-                   "https://ghfast.top/")
+# 国内镜像前缀（拼在完整 GitHub URL 前面；顺序即尝试顺序，镜像优先、
+# 直连最后。2026-12-23 内容复核：只有这两家返回合法 atom，其余
+# 候选镜像为停放页/网站 UI/超时，已全部移除，不许加回）
+MIRROR_PREFIXES = ("https://gh-proxy.com/", "https://gh-proxy.org/")
+# 检查兜底 manifest（仅检查拿版本号、下载不变；顺序即尝试顺序）。
+# 仓库根 ota.json 形如 {"version": "x.y.z"}，发版时随仓库同步更新；
+# jsDelivr 读 main 分支，pages.dev 由官网发布流程同步同一文件。
+_REPO_NAME = REPO.split("/", 1)[1]
+MANIFEST_URLS = (f"https://cdn.jsdelivr.net/gh/{REPO}@main/ota.json",
+                 f"https://jovqo.pages.dev/ota/{_REPO_NAME}.json")
 _GITHUB_HOSTS = frozenset({"github.com"})
-_CHECK_DIRECT_TIMEOUT = 8.0   # 检查更新直连短超时，超时即换镜像
-_SHA_FETCH_TIMEOUT = 15.0     # .sha256 小文件单来源超时
-_DOWNLOAD_STALL_TIMEOUT = 30.0  # 下载单来源无数据超时（非总时长），超时换源
+_DIRECT_TIMEOUT = 3.0         # 直连源超时上限（检查/.sha256/下载 stall）
+_CHECK_DIRECT_TIMEOUT = _DIRECT_TIMEOUT  # 检查直连兜底短超时
+_CHECK_MIRROR_TIMEOUT = 8.0   # 检查镜像每源超时上限
+_CHECK_MANIFEST_TIMEOUT = 5.0  # 检查 manifest 每源超时上限
+_SHA_FETCH_TIMEOUT = 15.0     # .sha256 小文件镜像单来源超时
+_DOWNLOAD_STALL_TIMEOUT = 30.0  # 下载镜像单来源无数据超时（非总时长），超时换源
 
 STAGES = ("checking", "downloading", "verifying", "backup",
           "installing", "done", "failed", "cancelled")
@@ -129,21 +146,23 @@ def is_newer(remote: str, current: str) -> bool:
     return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
 
 def _source_urls(url: str) -> list[tuple[str, str]]:
-    """来源链：[(来源名, URL)]，直连 → 各镜像前缀。只给 github.com
-    的 https URL 加镜像前缀，其它 URL 只直连（本地 dummy
+    """来源链：[(来源名, URL)]，各镜像前缀 → 直连最后。只给
+    github.com 的 https URL 加镜像前缀，其它 URL 只直连（本地 dummy
     测试注入的地址不受影响，也不会把任意 URL 送去镜像）。"""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if host not in _GITHUB_HOSTS or not url.lower().startswith("https://"):
         return [("direct", url)]
-    return [("direct", url)] + [
-        (urllib.parse.urlparse(p).hostname or p, p + url)
-        for p in MIRROR_PREFIXES]
+    return [(urllib.parse.urlparse(p).hostname or p, p + url)
+            for p in MIRROR_PREFIXES] + [("direct", url)]
 
 
 def _open_url(url: str, timeout: float):
-    """统一出口（dummy 测试可注入假传输层）。"""
+    """统一出口（dummy 测试可注入假传输层）。ProxyHandler({}) 显式
+    禁用系统/环境代理：关 VPN 后系统代理残留指向死端口时，默认
+    opener 会让镜像请求一起死，OTA 必须直连所选来源。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(url, headers=_UA)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return opener.open(req, timeout=timeout)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -158,8 +177,10 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _open_url_no_redirect(url: str, timeout: float):
-    """不跟随重定向的统一出口（dummy 测试可注入假传输层）。"""
-    opener = urllib.request.build_opener(_NoRedirectHandler)
+    """不跟随重定向的统一出口（dummy 测试可注入假传输层）。
+    同样 ProxyHandler({}) 禁系统/环境代理。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         _NoRedirectHandler)
     req = urllib.request.Request(url, headers=_UA)
     return opener.open(req, timeout=timeout)
 
@@ -280,6 +301,23 @@ def parse_atom_latest(raw: bytes) -> tuple[str, str, str]:
     return version, title, notes or title
 
 
+def parse_manifest_version(raw: bytes) -> str:
+    """解析检查兜底 manifest {"version": "x.y.z"}，返回纯数字版本串。
+    坏 JSON / 非对象 / version 非字符串 / 版本格式不对一律抛
+    _BadPayload(bad_manifest)，调用方换下一个来源。manifest 只
+    提供版本号，下载 URL 仍按固定资产名拼（见 _asset_urls）。"""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise _BadPayload("bad_manifest")
+    if not isinstance(data, dict) or not isinstance(data.get("version"), str):
+        raise _BadPayload("bad_manifest")
+    version = _version_from_tag(data["version"])
+    if not version:
+        raise _BadPayload("bad_manifest")
+    return version
+
+
 def _asset_urls(version: str) -> tuple[str, str]:
     """按 CI 固定资产名拼 (download_url, sha256_url)。"""
     name = _ASSET_NAME_TEMPLATE.format(version=version)
@@ -288,16 +326,24 @@ def _asset_urls(version: str) -> tuple[str, str]:
 
 
 def _fetch_latest_tag(timeout: float, cancel_event=None):
-    """拿最新 tag，顺序：(a) 直连 releases/latest 不跟随重定向解析
-    Location；(b) 三镜像前缀拼 releases.atom 解析首个 entry；
-    (c) 直连 atom 兜底。任一成功返回 (version, notes, source, 此前
-    失败摘要)；全部失败抛 _FetchFailed（逐源摘要），取消抛 _Cancelled。
-    直连两处都用短超时（8 秒），超时即换源。"""
-    plan = [("direct-redirect", "direct", "redirect", RELEASES_LATEST_URL,
-             min(timeout, _CHECK_DIRECT_TIMEOUT))]
-    plan += [(urllib.parse.urlparse(p).hostname or p,
-              urllib.parse.urlparse(p).hostname or p, "atom",
-              p + RELEASES_ATOM_URL, timeout) for p in MIRROR_PREFIXES]
+    """拿最新 tag，镜像优先顺序：(a) 两镜像前缀拼 releases.atom
+    解析首个 entry（每源 ≤8 秒）；(b) 检查兜底 manifest 依次
+    jsDelivr → jovqo.pages.dev（每源 ≤5 秒，只拿版本号，notes
+    为空）；(c) 直连 releases/latest 不跟随重定向解析 Location；
+    (d) 直连 atom 兜底。直连两处超时都压到 3 秒——大陆直连常
+    超时，不能让它拖死整条链。任一成功返回
+    (version, notes, source, 此前失败摘要)；全部失败抛
+    _FetchFailed（逐源摘要），取消抛 _Cancelled。"""
+    plan = [(urllib.parse.urlparse(p).hostname or p,
+             urllib.parse.urlparse(p).hostname or p, "atom",
+             p + RELEASES_ATOM_URL, min(timeout, _CHECK_MIRROR_TIMEOUT))
+            for p in MIRROR_PREFIXES]
+    plan += [(urllib.parse.urlparse(u).hostname or u,
+              urllib.parse.urlparse(u).hostname or u, "manifest",
+              u, min(timeout, _CHECK_MANIFEST_TIMEOUT))
+             for u in MANIFEST_URLS]
+    plan.append(("direct-redirect", "direct", "redirect",
+                 RELEASES_LATEST_URL, min(timeout, _CHECK_DIRECT_TIMEOUT)))
     plan.append(("direct-atom", "direct", "atom", RELEASES_ATOM_URL,
                  min(timeout, _CHECK_DIRECT_TIMEOUT)))
     failures: list[str] = []
@@ -328,6 +374,12 @@ def _fetch_latest_tag(timeout: float, cancel_event=None):
                     raise urllib.error.HTTPError(url, status, "http",
                                                  None, None)
                 raise _BadPayload("bad_redirect")  # 200 无重定向，拿不到 tag
+            if kind == "manifest":
+                with _open_url(url, t) as resp:
+                    raw = resp.read((64 << 10) + 1)
+                if len(raw) > (64 << 10):
+                    raise _BadPayload("too_large")
+                return parse_manifest_version(raw), "", source, failures
             with _open_url(url, t) as resp:
                 raw = resp.read((4 << 20) + 1)
             if len(raw) > (4 << 20):
@@ -390,11 +442,14 @@ def check_latest(current_version: str, timeout: float = 10.0,
                                          有新版但资产不合格，拒绝
     {status: error, detail}              全部来源失败，detail 带逐源摘要
     {status: cancelled}                  cancel_event 已置位
-    生产路径不用 GitHub REST API（未认证限流 403）：直连
-    releases/latest 重定向拿 tag → 三镜像 releases.atom → 直连 atom
-    兜底（见 _fetch_latest_tag），直连短超时 8 秒；资产 URL 按 CI
-    固定资产名拼，expected_sha256 置空（.sha256 校验仍强制）。
-    source 为成功来源（direct / 镜像域名）。releases_api 仅供本地
+    生产路径不用 GitHub REST API（未认证限流 403）：两镜像
+    releases.atom → 检查兜底 manifest（jsDelivr → jovqo.pages.dev，
+    仅拿版本号）→ 直连 releases/latest 重定向拿 tag → 直连 atom
+    兜底（见 _fetch_latest_tag），镜像每源 ≤8 秒、manifest 每源
+    ≤5 秒、直连 3 秒；资产 URL 按 CI 固定资产名拼（manifest
+    来源同样如此，下载链不变），expected_sha256 置空（.sha256
+    校验仍强制）。source 为成功来源（direct / 镜像或 manifest
+    域名）。releases_api 仅供本地
     dummy 测试注入，注入时走旧 JSON 解析路径，生产勿传。"""
     _emit(progress, "checking")
     if _is_cancelled(cancel_event):
@@ -473,7 +528,7 @@ def _download_verified_detailed(info: UpdateInfo, dest_dir: Path,
     detail: ok 时为成功来源（direct/镜像域名）；失败时为各来源失败摘要或
     digest_mismatch。失败/取消一律删除残留；阶段事件在此发出
     （downloading/verifying/failed/cancelled）。
-    .sha256 与 exe 都沿来源链（直连→镜像）尝试，某来源传输失败/超时/中断
+    .sha256 与 exe 都沿来源链（镜像→直连最后）尝试，某来源传输失败/超时/中断
     就换下一个重下（进度 downloaded 归零重发）；但校验不一致（.sha256
     内容与 digest 不符、或下载文件哈希不符）一律立即拒绝并删文件，
     不换源、不安装——镜像只是传输通道，校验标准不放松。"""
@@ -504,7 +559,8 @@ def _download_verified_detailed(info: UpdateInfo, dest_dir: Path,
         try:
             expected_from_file, _sha_source, _f = _fetch_validated(
                 info.sha256_url, min(timeout, _SHA_FETCH_TIMEOUT),
-                _validate_sha, cancel_event=cancel_event)
+                _validate_sha, cancel_event=cancel_event,
+                direct_timeout=_DIRECT_TIMEOUT)
         except _FetchFailed as e:
             dest.unlink(missing_ok=True)
             if e.failures and all(
@@ -534,10 +590,12 @@ def _download_verified_detailed(info: UpdateInfo, dest_dir: Path,
             speed = 0.0
             # 首源与换源都归零重发进度，UI 不会看到假的已下载量
             _emit(progress, "downloading", 0, 0, version=info.version)
+            stall = min(timeout, _DOWNLOAD_STALL_TIMEOUT)
+            if source == "direct":
+                stall = min(stall, _DIRECT_TIMEOUT)  # 直连兜底源不拖
             try:
                 last_emit = last_tick = time.monotonic()
-                with _open_url(cand, min(timeout, _DOWNLOAD_STALL_TIMEOUT)) \
-                        as resp, open(dest, "wb") as f:
+                with _open_url(cand, stall) as resp, open(dest, "wb") as f:
                     try:
                         total = int(resp.headers.get("Content-Length") or 0)
                     except (TypeError, ValueError):

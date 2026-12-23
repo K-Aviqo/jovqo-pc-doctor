@@ -18,12 +18,12 @@ def _fn_body(src, name):
     return src[i:min(j, k)]
 
 
-def test_version_104_everywhere():
-    assert app.VERSION == "1.0.4"
-    assert 'id="ver">1.0.4<' in HTML
+def test_version_105_everywhere():
+    assert app.VERSION == "1.0.5"
+    assert 'id="ver">1.0.5<' in HTML
     yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-    assert "v1.0.4" in yml and "1.0.3" not in yml
-    assert "1.0.3" not in (ROOT / "app.py").read_text(encoding="utf-8")
+    assert "v1.0.5" in yml and "1.0.4" not in yml
+    assert "1.0.4" not in (ROOT / "app.py").read_text(encoding="utf-8")
 
 
 def test_modal_outside_pages_survives_rerender():
@@ -95,7 +95,7 @@ def _reset_ota():
 def test_backend_seq_boot_cancelling():
     _reset_ota()
     snap = app.ota_progress_snapshot()
-    assert snap["current"] == "1.0.4" and snap["boot"] and snap["seq"] >= 0
+    assert snap["current"] == "1.0.5" and snap["boot"] and snap["seq"] >= 0
     assert snap["cancelling"] is False
     assert app.start_ota_apply({})["ok"] is False     # 未确认不启动
     assert app.cancel_ota()["error"] == "not_running"
@@ -103,7 +103,7 @@ def test_backend_seq_boot_cancelling():
     ev = threading.Event()
     with app._ota_lock:
         app._ota_state.update({"running": True, "stage": "downloading",
-                               "version": "1.0.5"})
+                               "version": "1.0.6"})
         app._ota_cancel = ev
     seq0 = app.ota_progress_snapshot()["seq"]
     r = app.cancel_ota()
@@ -114,13 +114,13 @@ def test_backend_seq_boot_cancelling():
     # 空 version 事件不覆盖已知目标版本；seq 单调递增
     app._ota_on_progress({"stage": "checking", "version": "", "reason": ""})
     snap = app.ota_progress_snapshot()
-    assert snap["version"] == "1.0.5" and snap["seq"] > r["progress"]["seq"]
+    assert snap["version"] == "1.0.6" and snap["seq"] > r["progress"]["seq"]
     _reset_ota()
 
 
 def test_backend_finish_stage_mapping():
     _reset_ota()
-    app._ota_finish({"status": "latest", "version": "1.0.4"})
+    app._ota_finish({"status": "latest", "version": "1.0.5"})
     snap = app.ota_progress_snapshot()
     assert snap["stage"] == "done" and snap["running"] is False  # 不是 failed
     app._ota_finish({"status": "cancelled"})
