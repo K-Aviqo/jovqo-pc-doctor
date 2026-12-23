@@ -17,7 +17,10 @@ jobs:
           unzip -o jovqo-pc-doctor-sync.zip -d /tmp/unpacked
           SRC=/tmp/unpacked
           if [ "$(ls -A /tmp/unpacked | wc -l)" -eq 1 ]; then ONLY=$(ls -A /tmp/unpacked); if [ -d "/tmp/unpacked/$ONLY" ] && [ ! -f /tmp/unpacked/README.md ] && [ ! -f /tmp/unpacked/package.json ]; then SRC="/tmp/unpacked/$ONLY"; fi; fi
-          rsync -a --delete --exclude '.git' --exclude 'jovqo-pc-doctor-sync.zip' "$SRC"/ ./
+          echo '=== WORKFLOW DIFF BEGIN ==='
+          diff -ru --exclude=sync-import.yml .github/workflows "$SRC/.github/workflows" || true
+          echo '=== WORKFLOW DIFF END ==='
+          rsync -a --delete --exclude '.git' --exclude 'jovqo-pc-doctor-sync.zip' --exclude '.github/workflows/' "$SRC"/ ./
           rm -f jovqo-pc-doctor-sync.zip .github/workflows/sync-import.yml
           git config user.name github-actions
           git config user.email github-actions@github.com
