@@ -1,0 +1,33 @@
+name: sync-import
+on:
+  push:
+    branches: [main]
+    paths: ['jovqo-pc-doctor-sync.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack sync zip over repo
+        env:
+          ZIP: jovqo-pc-doctor-sync.zip
+          VER: v1.0.6
+        run: |
+          set -e
+          ls -la "$ZIP"
+          rm -rf /tmp/sync && mkdir -p /tmp/sync
+          unzip -o "$ZIP" -d /tmp/sync
+          find /tmp/sync -maxdepth 2 | head -100
+          diff -r -x sync-import.yml .github/workflows /tmp/sync/.github/workflows > .sync-workflow-diff.txt || true
+          rsync -a --delete --exclude='.git/' --exclude='.github/workflows/' --exclude="$ZIP" --exclude='.sync-workflow-diff.txt' /tmp/sync/ ./
+          rm -f "$ZIP"
+          find . -path ./.git -prune -o -name '*.sh' -type f -exec chmod +x {} +
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git commit -m "sync: import $VER source (R2 OTA)" || { echo 'nothing to commit'; exit 0; }
+          git push
