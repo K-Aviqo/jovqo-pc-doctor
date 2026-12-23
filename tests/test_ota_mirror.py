@@ -34,7 +34,7 @@ _spec.loader.exec_module(mod)
 IS_VPN = mod.REPO.endswith("jovqo-vpn")
 EXE = ("jovqo-vpn-windows-v9.9.9.exe" if IS_VPN
        else "jovqo-pc-doctor-windows-v9.9.9.exe")
-CURRENT = "4.2.4" if IS_VPN else "1.0.3"
+CURRENT = "4.2.4" if IS_VPN else "1.0.4"
 PAYLOAD = (b"JOVQO-OTA-MIRROR-" * 40_000)[:600_001]
 GOOD_SHA = hashlib.sha256(PAYLOAD).hexdigest()
 WRONG_SHA = hashlib.sha256(b"tampered").hexdigest()
@@ -420,9 +420,9 @@ def test_version():
         assert "4.2.3" not in vinfo
     else:
         app = (ROOT / "app.py").read_text(encoding="utf-8")
-        assert 'VERSION = "1.0.3"' in app
+        assert 'VERSION = "1.0.4"' in app
         html = (ROOT / "static/index.html").read_text(encoding="utf-8")
-        assert 'id="ver">1.0.3<' in html
+        assert 'id="ver">1.0.4<' in html
 
 
 if __name__ == "__main__":

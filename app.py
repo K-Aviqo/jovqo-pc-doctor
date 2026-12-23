@@ -1,4 +1,4 @@
-"""JOVQO 电脑管家 v1.0.3 — 本地检测服务（零遥测，数据不出本机）。
+"""JOVQO 电脑管家 v1.0.4 — 本地检测服务（零遥测，数据不出本机）。
 Windows: PowerShell CIM 读取硬件/驱动/启动项；Linux/macOS: /proc 与系统文件尽力读取，
 读不到明示 unavailable，绝不编造。删除/重置类操作必须 confirm=true 且只碰白名单。"""
 from __future__ import annotations
@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"; DATA.mkdir(exist_ok=True)
 IS_WIN = os.name == "nt"
@@ -247,30 +247,48 @@ def do_action(action, payload):
 # 本地 dummy 演练注入（模拟 Releases API / 替换目标），生产不设置。
 _ota_lock = threading.Lock()
 _ota_cancel = None
+# seq 单调递增：前端丢弃乱序/过期的轮询响应；boot 标识本进程，OTA 重启后
+# 前端据此识别"已重启"而不是把新进程的 idle 当过期响应丢掉。
+_ota_seq = 0
+_ota_boot = f"{os.getpid()}-{int(time.time())}"
 _ota_state = {"running": False, "stage": "idle", "downloaded": 0, "total": 0,
               "percent": None, "speed_bps": 0.0, "eta_sec": None,
-              "version": "", "reason": "", "result": None}
+              "version": "", "reason": "", "result": None,
+              "cancelling": False}
 
 def _ota_on_progress(event):
+    # worker 只发信号更新状态字典，不碰 UI、不阻塞下载（回调在 ota.py 已吞错）
+    global _ota_seq
     with _ota_lock:
         for k in ("stage", "downloaded", "total", "percent", "speed_bps",
                   "eta_sec", "version", "reason"):
             if k in event:
+                # 空 version/reason 不覆盖已知值（check 阶段事件不带目标版本）
+                if k in ("version", "reason") and not event[k] and _ota_state[k]:
+                    continue
                 _ota_state[k] = event[k]
+        _ota_seq += 1
 
 def ota_progress_snapshot():
     with _ota_lock:
-        return {"current": VERSION, **_ota_state}
+        return {"current": VERSION, "seq": _ota_seq, "boot": _ota_boot,
+                **_ota_state}
 
 def _ota_finish(result):
+    global _ota_seq
     with _ota_lock:
         _ota_state["running"] = False
+        _ota_state["cancelling"] = False
         _ota_state["result"] = result
+        _ota_seq += 1
         if result.get("status") in ("updated", "scheduled"):
             _ota_state["stage"] = "done" if result["status"] == "updated" else "installing"
             _ota_state["percent"] = 100.0
         elif result.get("status") == "cancelled":
             _ota_state["stage"] = "cancelled"
+        elif result.get("status") in ("latest", "no_release"):
+            # 已是最新/暂无发布不是失败，别让 UI 显示【失败】
+            _ota_state["stage"] = "done"
         elif _ota_state["stage"] not in ("failed", "cancelled"):
             _ota_state["stage"] = "failed"
             _ota_state["reason"] = result.get("reason") or result.get("status") or ""
@@ -303,17 +321,19 @@ def _ota_worker(cancel_event):
                      "detail": type(e).__name__})
 
 def start_ota_apply(payload):
-    global _ota_cancel
+    global _ota_cancel, _ota_seq
     if not payload.get("confirm"):
         return {"ok": False, "error": "需要用户确认（confirm=true）"}
     with _ota_lock:
         if _ota_state["running"]:
             return {"ok": False, "error": "already_running",
-                    "progress": {"current": VERSION, **_ota_state}}
+                    "progress": {"current": VERSION, "seq": _ota_seq,
+                                 "boot": _ota_boot, **_ota_state}}
         _ota_state.update({"running": True, "stage": "checking", "downloaded": 0,
                            "total": 0, "percent": None, "speed_bps": 0.0,
                            "eta_sec": None, "version": "", "reason": "",
-                           "result": None})
+                           "result": None, "cancelling": False})
+        _ota_seq += 1
         _ota_cancel = threading.Event()
         cancel_event = _ota_cancel
     threading.Thread(target=_ota_worker, args=(cancel_event,),
@@ -321,9 +341,15 @@ def start_ota_apply(payload):
     return {"ok": True, "progress": ota_progress_snapshot()}
 
 def cancel_ota():
+    # 只置取消事件并标记 cancelling；真正停下由 worker 确认后发 cancelled，
+    # 前端据 cancelling 显示"正在取消"，不假报已取消（阻塞读最长等 stall 超时）
+    global _ota_seq
     with _ota_lock:
         running = _ota_state["running"]
         ev = _ota_cancel
+        if running and ev is not None:
+            _ota_state["cancelling"] = True
+            _ota_seq += 1
     if not running or ev is None:
         return {"ok": False, "error": "not_running",
                 "progress": ota_progress_snapshot()}
