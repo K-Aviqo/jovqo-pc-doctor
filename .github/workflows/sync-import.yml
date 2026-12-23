@@ -1,0 +1,25 @@
+name: sync-import
+on:
+  push:
+    paths: ['jovqo-pc-doctor-sync.zip', '.github/workflows/sync-import.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          set -eux
+          test -f jovqo-pc-doctor-sync.zip
+          mkdir -p /tmp/unpacked
+          unzip -o jovqo-pc-doctor-sync.zip -d /tmp/unpacked
+          SRC=/tmp/unpacked
+          if [ "$(ls -A /tmp/unpacked | wc -l)" -eq 1 ]; then ONLY=$(ls -A /tmp/unpacked); if [ -d "/tmp/unpacked/$ONLY" ] && [ ! -f /tmp/unpacked/README.md ] && [ ! -f /tmp/unpacked/package.json ]; then SRC="/tmp/unpacked/$ONLY"; fi; fi
+          rsync -a --delete --exclude '.git' --exclude 'jovqo-pc-doctor-sync.zip' "$SRC"/ ./
+          rm -f jovqo-pc-doctor-sync.zip .github/workflows/sync-import.yml
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add -A
+          git diff --cached --quiet || { git commit -m 'sync: mirror OTA v1.0.2'; git push; }
