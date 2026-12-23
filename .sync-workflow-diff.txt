@@ -1,5 +1,0 @@
-diff -r -x sync-import.yml .github/workflows/release.yml /tmp/sync/.github/workflows/release.yml
-7c7
-<     inputs: {tag: {description: "Existing tag, e.g. v1.0.5", required: true}}
----
->     inputs: {tag: {description: "Existing tag, e.g. v1.0.6", required: true}}
