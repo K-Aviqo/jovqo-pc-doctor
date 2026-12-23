@@ -7,6 +7,13 @@ SHA-256 校验 → 备份 → 替换 → 失败回滚。署名：JOVQO。
 - apply_update 未经 confirmed=True 一律拒绝，不下载、不动文件；
 - 校验不过删除下载文件、绝不替换；替换前备份（.bak-ota-<时间>），失败回滚；
 - 仓库无 Release（404）如实返回 no_release，不编造、不静默吞掉；
+- 国内镜像 fallback：直连 GitHub 失败（网络错误/超时/403/429/5xx/404/
+  坏响应）时依次试 gh-proxy.com → gh-proxy.org → ghfast.top 前缀镜像
+  （仅 github.com / api.github.com 的 URL 加前缀，其它 URL 只直连），
+  不开 VPN 也能检查/下载；镜像只是传输通道，校验标准不放松；
+- Release 资产 digest（sha256:<hex>，GitHub 提供，如有）与 .sha256
+  文件内容、下载文件三者必须一致，任一不一致拒绝并删文件；无 digest
+  时仍必须有同名 .sha256 且校验通过，无校验文件拒绝；
 - 不静默安装：确认弹窗由 UI 负责，确认结果以 confirmed 参数传入本模块。
 
 进度回调（2026-12-23 进度条标准）：
@@ -32,6 +39,7 @@ import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -44,6 +52,13 @@ _DOWNLOAD_NAME = "JOVQO-PCDoctor-update.exe"  # 下载落盘文件名
 _SCRIPT_NAME = "jovqo-pcdoctor-ota-updater.bat"
 _CHUNK = 256 * 1024          # 分块大小：进度粒度与开销的折中
 _EMIT_INTERVAL = 0.1         # 下载进度回调最小间隔（秒），首/末帧必发
+# 国内镜像 fallback 前缀（拼在完整 GitHub URL 前面；顺序即尝试顺序）
+MIRROR_PREFIXES = ("https://gh-proxy.com/", "https://gh-proxy.org/",
+                   "https://ghfast.top/")
+_GITHUB_HOSTS = frozenset({"github.com", "api.github.com"})
+_CHECK_DIRECT_TIMEOUT = 8.0   # 检查更新直连短超时，超时即换镜像
+_SHA_FETCH_TIMEOUT = 15.0     # .sha256 小文件单来源超时
+_DOWNLOAD_STALL_TIMEOUT = 30.0  # 下载单来源无数据超时（非总时长），超时换源
 
 STAGES = ("checking", "downloading", "verifying", "backup",
           "installing", "done", "failed", "cancelled")
@@ -55,6 +70,7 @@ class UpdateInfo:
     download_url: str
     sha256_url: str
     notes: str = ""
+    expected_sha256: str = ""  # Release 资产 digest 的 hex（无 digest 为空）
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -100,6 +116,76 @@ def is_newer(remote: str, current: str) -> bool:
     n = max(len(a), len(b))
     return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
 
+def _source_urls(url: str) -> list[tuple[str, str]]:
+    """来源链：[(来源名, URL)]，直连 → 各镜像前缀。只给 github.com /
+    api.github.com 的 https URL 加镜像前缀，其它 URL 只直连（本地 dummy
+    测试注入的地址不受影响，也不会把任意 URL 送去镜像）。"""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host not in _GITHUB_HOSTS or not url.lower().startswith("https://"):
+        return [("direct", url)]
+    return [("direct", url)] + [
+        (urllib.parse.urlparse(p).hostname or p, p + url)
+        for p in MIRROR_PREFIXES]
+
+
+def _open_url(url: str, timeout: float):
+    """统一出口（dummy 测试可注入假传输层）。"""
+    req = urllib.request.Request(url, headers=_UA)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+class _BadPayload(Exception):
+    """来源返回了但内容不合格（坏 JSON / 坏校验文件等），换下一个来源。"""
+
+    def __init__(self, kind: str):
+        super().__init__(kind)
+        self.kind = kind
+
+
+class _FetchFailed(Exception):
+    """全部来源失败；failures 为 ["direct:http_403", "gh-proxy.com:URLError", …]。"""
+
+    def __init__(self, failures: list[str]):
+        super().__init__("; ".join(failures))
+        self.failures = failures
+
+
+def _failure_kind(e: Exception) -> str:
+    if isinstance(e, _BadPayload):
+        return e.kind
+    if isinstance(e, urllib.error.HTTPError):
+        return f"http_{e.code}"
+    if str(e) == "short_read":
+        return "short_read"
+    return type(e).__name__
+
+
+def _fetch_validated(url: str, timeout: float, validate, cancel_event=None,
+                     direct_timeout: float | None = None,
+                     max_bytes: int = 4 << 20):
+    """沿来源链抓小文件（API JSON / .sha256）并用 validate(bytes) 校验内容；
+    网络错误/超时/HTTP 错误/内容不合格都换下一个来源。成功返回
+    (validate 结果, 成功来源名, 此前失败摘要)；全部失败抛 _FetchFailed，
+    取消抛 _Cancelled。"""
+    failures: list[str] = []
+    for source, cand in _source_urls(url):
+        if _is_cancelled(cancel_event):
+            raise _Cancelled
+        t = timeout
+        if source == "direct" and direct_timeout is not None:
+            t = min(timeout, direct_timeout)
+        try:
+            with _open_url(cand, t) as resp:
+                raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                raise _BadPayload("too_large")
+            return validate(raw), source, failures
+        except _Cancelled:
+            raise
+        except Exception as e:
+            failures.append(f"{source}:{_failure_kind(e)}")
+    raise _FetchFailed(failures)
+
 
 def _pick_exe_name(assets: dict) -> str:
     """电脑管家：任意 exe 均可，多个时优先名字含 windows 的。"""
@@ -109,22 +195,35 @@ def _pick_exe_name(assets: dict) -> str:
 
 
 def parse_release_detailed(data: dict, current_version: str) -> tuple[UpdateInfo | None, str]:
-    """返回 (UpdateInfo|None, reason)。reason: ok|not_newer|missing_asset|missing_sha256|bad_tag"""
+    """返回 (UpdateInfo|None, reason)。reason: ok|not_newer|missing_asset|missing_sha256|bad_tag|bad_digest"""
     tag = str(data.get("tag_name") or "").lstrip("vV")
     if not tag:
         return None, "bad_tag"
     if not is_newer(tag, current_version):
         return None, "not_newer"
-    assets = {str(a.get("name") or ""): str(a.get("browser_download_url") or "")
-              for a in data.get("assets") or [] if isinstance(a, dict)}
+    assets = {str(a["name"]): a for a in data.get("assets") or []
+              if isinstance(a, dict) and a.get("name")}
     exe_name = _pick_exe_name(assets)
-    if not exe_name or not assets.get(exe_name):
+    exe_asset = assets.get(exe_name) or {}
+    download_url = str(exe_asset.get("browser_download_url") or "")
+    if not exe_name or not download_url:
         return None, "missing_asset"
-    sha_url = assets.get(exe_name + ".sha256", "")
+    sha_url = str((assets.get(exe_name + ".sha256") or {})
+                  .get("browser_download_url") or "")
     if not sha_url:
         return None, "missing_sha256"
-    return UpdateInfo(tag, assets[exe_name], sha_url,
-                      str(data.get("body") or "")[:2000]), "ok"
+    # GitHub 资产 digest（sha256:<hex>）：有就必须格式正确并存下，下载时
+    # 与 .sha256 文件内容、下载文件三方比对；格式坏视为资产不合格，拒绝。
+    digest_raw = str(exe_asset.get("digest") or "").strip().lower()
+    expected_sha256 = ""
+    if digest_raw:
+        m = re.fullmatch(r"sha256:([0-9a-f]{64})", digest_raw)
+        if not m:
+            return None, "bad_digest"
+        expected_sha256 = m.group(1)
+    return UpdateInfo(tag, download_url, sha_url,
+                      str(data.get("body") or "")[:2000],
+                      expected_sha256), "ok"
 
 
 def parse_release(data: dict, current_version: str) -> UpdateInfo | None:
@@ -136,39 +235,52 @@ def check_latest(current_version: str, timeout: float = 10.0,
                  releases_api: str | None = None,
                  progress=None, cancel_event=None) -> dict:
     """统一 status dict：
-    {status: update, update: {version, download_url, sha256_url, notes}}
-    {status: latest, version}            已是最新（或远端不比当前新）
-    {status: no_release, detail}         仓库无 Release（404），如实返回
-    {status: refused, reason, version}   有新版但缺 exe/.sha256，拒绝更新
-    {status: error, detail}              网络/HTTP/解析失败
+    {status: update, update: {version, download_url, sha256_url, notes,
+                              expected_sha256}, source}
+    {status: latest, version, source}    已是最新（或远端不比当前新）
+    {status: no_release, detail}         全部来源 404，如实返回
+    {status: refused, reason, version, source} 有新版但资产不合格，拒绝
+    {status: error, detail}              全部来源失败，detail 带各来源摘要
+    source: 成功来源（direct / 镜像域名）。直连短超时（8 秒），网络错误/
+    超时/HTTP 403/429/5xx/404/坏响应依次换镜像，全部失败才 error。
     {status: cancelled}                  cancel_event 已置位
     releases_api 仅供本地 dummy 测试注入，生产勿传。"""
     _emit(progress, "checking")
     if _is_cancelled(cancel_event):
         _emit(progress, "cancelled", reason="cancelled")
         return {"status": "cancelled"}
+    def _validate(raw: bytes) -> dict:
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise _BadPayload("bad_payload")
+        if not isinstance(data, dict):
+            raise _BadPayload("bad_payload")
+        return data
+
     try:
-        req = urllib.request.Request(releases_api or RELEASES_API, headers=_UA)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return {"status": "no_release", "detail": "HTTP 404"}
-        _emit(progress, "failed", reason=f"http_{e.code}")
-        return {"status": "error", "detail": f"HTTP {e.code}"}
-    except Exception as e:
+        data, source, _failures = _fetch_validated(
+            releases_api or RELEASES_API, timeout, _validate,
+            cancel_event=cancel_event,
+            direct_timeout=_CHECK_DIRECT_TIMEOUT)
+    except _Cancelled:
+        _emit(progress, "cancelled", reason="cancelled")
+        return {"status": "cancelled"}
+    except _FetchFailed as e:
+        if e.failures and all(f.endswith(":http_404") for f in e.failures):
+            return {"status": "no_release",
+                    "detail": "HTTP 404; " + "; ".join(e.failures)}
         _emit(progress, "failed", reason="check_failed")
-        return {"status": "error", "detail": type(e).__name__}
-    if not isinstance(data, dict):
-        _emit(progress, "failed", reason="bad_payload")
-        return {"status": "error", "detail": "bad_payload"}
+        return {"status": "error", "detail": "; ".join(e.failures)}
     info, reason = parse_release_detailed(data, current_version)
     version = str(data.get("tag_name") or "").lstrip("vV")
     if info:
-        return {"status": "update", "update": info.to_dict()}
+        return {"status": "update", "update": info.to_dict(),
+                "source": source}
     if reason == "not_newer":
-        return {"status": "latest", "version": version}
-    return {"status": "refused", "reason": reason, "version": version}
+        return {"status": "latest", "version": version, "source": source}
+    return {"status": "refused", "reason": reason, "version": version,
+            "source": source}
 
 
 def verify_sha256(path: Path, expected: str) -> bool:
@@ -186,59 +298,117 @@ def _download_verified_detailed(info: UpdateInfo, dest_dir: Path,
                                 cancel_event=None) -> tuple[Path | None, str, str, int]:
     """下载+校验。返回 (路径|None, reason, detail, total_bytes)。
     reason: ok|cancelled|missing_sha256|bad_checksum_file|checksum_failed|download_failed。
-    失败/取消一律删除残留；阶段事件在此发出（downloading/verifying/failed/cancelled）。"""
+    detail: ok 时为成功来源（direct/镜像域名）；失败时为各来源失败摘要或
+    digest_mismatch。失败/取消一律删除残留；阶段事件在此发出
+    （downloading/verifying/failed/cancelled）。
+    .sha256 与 exe 都沿来源链（直连→镜像）尝试，某来源传输失败/超时/中断
+    就换下一个重下（进度 downloaded 归零重发）；但校验不一致（.sha256
+    内容与 digest 不符、或下载文件哈希不符）一律立即拒绝并删文件，
+    不换源、不安装——镜像只是传输通道，校验标准不放松。"""
     if not info.sha256_url or not info.download_url:
         _emit(progress, "failed", version=info.version, reason="missing_sha256")
         return None, "missing_sha256", "", 0
+    digest = (info.expected_sha256 or "").strip().lower()
+    if digest.startswith("sha256:"):
+        digest = digest[len("sha256:"):]
+    if digest and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        _emit(progress, "failed", version=info.version,
+              reason="bad_checksum_file")
+        return None, "bad_checksum_file", "bad_digest", 0
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / _DOWNLOAD_NAME
     downloaded = total = 0
     try:
         if _is_cancelled(cancel_event):
             raise _Cancelled
-        req = urllib.request.Request(info.sha256_url, headers=_UA)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            parts = resp.read().decode("utf-8", "replace").split()
-        expected = parts[0].strip().lower() if parts else ""
-        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+
+        def _validate_sha(raw: bytes) -> str:
+            parts = raw.decode("utf-8", "replace").split()
+            exp = parts[0].strip().lower() if parts else ""
+            if not re.fullmatch(r"[0-9a-f]{64}", exp):
+                raise _BadPayload("bad_checksum_file")
+            return exp
+
+        try:
+            expected_from_file, _sha_source, _f = _fetch_validated(
+                info.sha256_url, min(timeout, _SHA_FETCH_TIMEOUT),
+                _validate_sha, cancel_event=cancel_event)
+        except _FetchFailed as e:
+            dest.unlink(missing_ok=True)
+            if e.failures and all(
+                    f.endswith(":bad_checksum_file") for f in e.failures):
+                _emit(progress, "failed", version=info.version,
+                      reason="bad_checksum_file")
+                return None, "bad_checksum_file", "; ".join(e.failures), 0
+            _emit(progress, "failed", version=info.version,
+                  reason="download_failed")
+            return None, "download_failed", "; ".join(e.failures), 0
+        if digest and expected_from_file != digest:
+            # .sha256 文件内容与 Release digest 不一致：拒绝，不下载 exe
             dest.unlink(missing_ok=True)
             _emit(progress, "failed", version=info.version,
-                  reason="bad_checksum_file")
-            return None, "bad_checksum_file", "", 0
+                  reason="checksum_failed")
+            return None, "checksum_failed", "digest_mismatch", 0
+        expected = digest or expected_from_file
         if _is_cancelled(cancel_event):
             raise _Cancelled
-        _emit(progress, "downloading", 0, 0, version=info.version)
-        req = urllib.request.Request(info.download_url, headers=_UA)
-        started = last_emit = last_tick = time.monotonic()
+        failures: list[str] = []
+        source = "direct"
         speed = 0.0
-        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
+        for source, cand in _source_urls(info.download_url):
+            if _is_cancelled(cancel_event):
+                raise _Cancelled
+            downloaded = total = 0
+            speed = 0.0
+            # 首源与换源都归零重发进度，UI 不会看到假的已下载量
+            _emit(progress, "downloading", 0, 0, version=info.version)
             try:
-                total = int(resp.headers.get("Content-Length") or 0)
-            except (TypeError, ValueError):
-                total = 0
-            _emit(progress, "downloading", 0, total, version=info.version)
-            while True:
-                if _is_cancelled(cancel_event):
-                    raise _Cancelled
-                chunk = resp.read(_CHUNK)
-                if not chunk:
-                    break
-                f.write(chunk)
-                downloaded += len(chunk)
-                now = time.monotonic()
-                dt = now - last_tick
-                if dt > 0:
-                    instant = len(chunk) / dt
-                    speed = instant if speed == 0 else speed * 0.7 + instant * 0.3
-                last_tick = now
-                if now - last_emit >= _EMIT_INTERVAL or (total and downloaded >= total):
-                    eta = (total - downloaded) / speed if total and speed > 0 else None
-                    _emit(progress, "downloading", downloaded, total, speed,
-                          round(eta, 1) if eta is not None else None,
+                last_emit = last_tick = time.monotonic()
+                with _open_url(cand, min(timeout, _DOWNLOAD_STALL_TIMEOUT)) \
+                        as resp, open(dest, "wb") as f:
+                    try:
+                        total = int(resp.headers.get("Content-Length") or 0)
+                    except (TypeError, ValueError):
+                        total = 0
+                    _emit(progress, "downloading", 0, total,
                           version=info.version)
-                    last_emit = now
-        if total and downloaded < total:
-            raise IOError("short_read")
+                    while True:
+                        if _is_cancelled(cancel_event):
+                            raise _Cancelled
+                        chunk = resp.read(_CHUNK)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        now = time.monotonic()
+                        dt = now - last_tick
+                        if dt > 0:
+                            instant = len(chunk) / dt
+                            speed = (instant if speed == 0
+                                     else speed * 0.7 + instant * 0.3)
+                        last_tick = now
+                        if (now - last_emit >= _EMIT_INTERVAL
+                                or (total and downloaded >= total)):
+                            eta = ((total - downloaded) / speed
+                                   if total and speed > 0 else None)
+                            _emit(progress, "downloading", downloaded, total,
+                                  speed,
+                                  round(eta, 1) if eta is not None else None,
+                                  version=info.version)
+                            last_emit = now
+                if total and downloaded < total:
+                    raise IOError("short_read")
+            except _Cancelled:
+                raise
+            except Exception as e:
+                failures.append(f"{source}:{_failure_kind(e)}")
+                dest.unlink(missing_ok=True)
+                continue
+            break
+        else:
+            _emit(progress, "failed", version=info.version,
+                  reason="download_failed")
+            return None, "download_failed", "; ".join(failures), total
         total = total or downloaded
         _emit(progress, "downloading", downloaded, total, speed, 0.0,
               version=info.version)
@@ -250,7 +420,7 @@ def _download_verified_detailed(info: UpdateInfo, dest_dir: Path,
             _emit(progress, "failed", downloaded, total, version=info.version,
                   reason="checksum_failed")
             return None, "checksum_failed", "", total
-        return dest, "ok", "", total
+        return dest, "ok", source, total
     except _Cancelled:
         dest.unlink(missing_ok=True)
         _emit(progress, "cancelled", downloaded, total, version=info.version,
@@ -395,12 +565,14 @@ def apply_update(info: UpdateInfo, current_exe: Path, current_version: str,
             return {"status": "refused", "reason": "launcher_failed",
                     "detail": type(e).__name__}
         return {"status": "scheduled", "backup": str(backup_exe),
-                "script": str(script), "version": info.version}
+                "script": str(script), "version": info.version,
+                "source": detail}
     result = _direct_replace(current_exe, new_exe, backup_exe,
                              replace_fn=replace_fn, progress=progress,
                              cancel_event=cancel_event,
                              version=info.version, total=total)
     result["version"] = info.version
+    result["source"] = detail
     if result["status"] in ("updated", "cancelled"):
         new_exe.unlink(missing_ok=True)
     return result
