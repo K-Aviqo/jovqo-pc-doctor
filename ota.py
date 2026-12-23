@@ -1,0 +1,406 @@
+"""JOVQO 电脑管家 OTA：GitHub Releases 检查 → 显示版本/日志 → 用户确认 → 下载 →
+SHA-256 校验 → 备份 → 替换 → 失败回滚。署名：JOVQO。
+
+安全边界（OTA 标准）：
+- 只查 github.com/K-Aviqo/jovqo-pc-doctor 官方仓库 Releases；
+- 资产必须带与 exe 同名的 .sha256 校验文件（<exe名>.sha256），无则拒绝；
+- apply_update 未经 confirmed=True 一律拒绝，不下载、不动文件；
+- 校验不过删除下载文件、绝不替换；替换前备份（.bak-ota-<时间>），失败回滚；
+- 仓库无 Release（404）如实返回 no_release，不编造、不静默吞掉；
+- 不静默安装：确认弹窗由 UI 负责，确认结果以 confirmed 参数传入本模块。
+
+进度回调（2026-12-23 进度条标准）：
+- progress(event_dict) 可选回调，event 字段：
+  stage: checking|downloading|verifying|backup|installing|done|failed|cancelled
+  downloaded/total: 已下载/总字节（total=0 表示服务器未给 Content-Length）
+  percent: 0-100 一位小数；total 未知且未完成时为 None（UI 显示不定进度）
+  speed_bps: 下载速度（字节/秒，指数平滑）；eta_sec: 预计剩余秒（未知为 None）
+  version / reason: 目标版本 / 失败或取消原因（无则空串）
+- cancel_event: threading.Event（或带 is_set() 的对象）；下载分块间、
+  校验前、备份/安装前检查，置位即删残留、发 cancelled 事件并返回
+  {status: cancelled}，当前版本不受影响。回调自身抛错不影响更新流程。
+- script 模式（Windows 运行中替换）：backup/installing 事件在生成并启动
+  替换脚本时发出，done 要等重启后新版自报，apply_update 返回 scheduled，
+  不假发 done。direct 模式完整发出 …→backup→installing→done。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from pathlib import Path
+
+REPO = "K-Aviqo/jovqo-pc-doctor"
+RELEASES_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+_UA = {"User-Agent": "JOVQO-PCDoctor-OTA", "Accept": "application/vnd.github+json"}
+_DOWNLOAD_NAME = "JOVQO-PCDoctor-update.exe"  # 下载落盘文件名
+_SCRIPT_NAME = "jovqo-pcdoctor-ota-updater.bat"
+_CHUNK = 256 * 1024          # 分块大小：进度粒度与开销的折中
+_EMIT_INTERVAL = 0.1         # 下载进度回调最小间隔（秒），首/末帧必发
+
+STAGES = ("checking", "downloading", "verifying", "backup",
+          "installing", "done", "failed", "cancelled")
+
+
+@dataclass
+class UpdateInfo:
+    version: str
+    download_url: str
+    sha256_url: str
+    notes: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _is_cancelled(cancel_event) -> bool:
+    if cancel_event is None:
+        return False
+    is_set = getattr(cancel_event, "is_set", None)
+    return bool(is_set()) if callable(is_set) else bool(cancel_event())
+
+
+def _emit(progress, stage: str, downloaded: int = 0, total: int = 0,
+          speed_bps: float = 0.0, eta_sec=None, version: str = "",
+          reason: str = "") -> None:
+    if progress is None:
+        return
+    if total:
+        percent = round(min(downloaded, total) / total * 100, 1)
+    elif stage == "done":
+        percent = 100.0
+    else:
+        percent = None
+    event = {"stage": stage, "downloaded": int(downloaded), "total": int(total),
+             "percent": percent, "speed_bps": float(speed_bps or 0.0),
+             "eta_sec": eta_sec, "version": version, "reason": reason}
+    try:
+        progress(event)
+    except Exception:
+        pass  # UI 回调出错绝不能中断更新本身
+
+
+def _ver_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", v or "")) or (0,)
+
+
+def is_newer(remote: str, current: str) -> bool:
+    a, b = _ver_tuple(remote), _ver_tuple(current)
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
+
+
+def _pick_exe_name(assets: dict) -> str:
+    """电脑管家：任意 exe 均可，多个时优先名字含 windows 的。"""
+    exes = [n for n in assets if n.lower().endswith(".exe")]
+    return next((n for n in exes if "windows" in n.lower()),
+                exes[0] if exes else "")
+
+
+def parse_release_detailed(data: dict, current_version: str) -> tuple[UpdateInfo | None, str]:
+    """返回 (UpdateInfo|None, reason)。reason: ok|not_newer|missing_asset|missing_sha256|bad_tag"""
+    tag = str(data.get("tag_name") or "").lstrip("vV")
+    if not tag:
+        return None, "bad_tag"
+    if not is_newer(tag, current_version):
+        return None, "not_newer"
+    assets = {str(a.get("name") or ""): str(a.get("browser_download_url") or "")
+              for a in data.get("assets") or [] if isinstance(a, dict)}
+    exe_name = _pick_exe_name(assets)
+    if not exe_name or not assets.get(exe_name):
+        return None, "missing_asset"
+    sha_url = assets.get(exe_name + ".sha256", "")
+    if not sha_url:
+        return None, "missing_sha256"
+    return UpdateInfo(tag, assets[exe_name], sha_url,
+                      str(data.get("body") or "")[:2000]), "ok"
+
+
+def parse_release(data: dict, current_version: str) -> UpdateInfo | None:
+    """兼容旧接口；新代码请用 parse_release_detailed / check_latest 拿拒绝原因。"""
+    return parse_release_detailed(data, current_version)[0]
+
+
+def check_latest(current_version: str, timeout: float = 10.0,
+                 releases_api: str | None = None,
+                 progress=None, cancel_event=None) -> dict:
+    """统一 status dict：
+    {status: update, update: {version, download_url, sha256_url, notes}}
+    {status: latest, version}            已是最新（或远端不比当前新）
+    {status: no_release, detail}         仓库无 Release（404），如实返回
+    {status: refused, reason, version}   有新版但缺 exe/.sha256，拒绝更新
+    {status: error, detail}              网络/HTTP/解析失败
+    {status: cancelled}                  cancel_event 已置位
+    releases_api 仅供本地 dummy 测试注入，生产勿传。"""
+    _emit(progress, "checking")
+    if _is_cancelled(cancel_event):
+        _emit(progress, "cancelled", reason="cancelled")
+        return {"status": "cancelled"}
+    try:
+        req = urllib.request.Request(releases_api or RELEASES_API, headers=_UA)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {"status": "no_release", "detail": "HTTP 404"}
+        _emit(progress, "failed", reason=f"http_{e.code}")
+        return {"status": "error", "detail": f"HTTP {e.code}"}
+    except Exception as e:
+        _emit(progress, "failed", reason="check_failed")
+        return {"status": "error", "detail": type(e).__name__}
+    if not isinstance(data, dict):
+        _emit(progress, "failed", reason="bad_payload")
+        return {"status": "error", "detail": "bad_payload"}
+    info, reason = parse_release_detailed(data, current_version)
+    version = str(data.get("tag_name") or "").lstrip("vV")
+    if info:
+        return {"status": "update", "update": info.to_dict()}
+    if reason == "not_newer":
+        return {"status": "latest", "version": version}
+    return {"status": "refused", "reason": reason, "version": version}
+
+
+def verify_sha256(path: Path, expected: str) -> bool:
+    if not re.fullmatch(r"[0-9a-f]{64}", (expected or "").strip().lower()):
+        return False
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest().lower() == expected.strip().lower()
+
+
+def _download_verified_detailed(info: UpdateInfo, dest_dir: Path,
+                                timeout: float = 120.0, progress=None,
+                                cancel_event=None) -> tuple[Path | None, str, str, int]:
+    """下载+校验。返回 (路径|None, reason, detail, total_bytes)。
+    reason: ok|cancelled|missing_sha256|bad_checksum_file|checksum_failed|download_failed。
+    失败/取消一律删除残留；阶段事件在此发出（downloading/verifying/failed/cancelled）。"""
+    if not info.sha256_url or not info.download_url:
+        _emit(progress, "failed", version=info.version, reason="missing_sha256")
+        return None, "missing_sha256", "", 0
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / _DOWNLOAD_NAME
+    downloaded = total = 0
+    try:
+        if _is_cancelled(cancel_event):
+            raise _Cancelled
+        req = urllib.request.Request(info.sha256_url, headers=_UA)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            parts = resp.read().decode("utf-8", "replace").split()
+        expected = parts[0].strip().lower() if parts else ""
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            dest.unlink(missing_ok=True)
+            _emit(progress, "failed", version=info.version,
+                  reason="bad_checksum_file")
+            return None, "bad_checksum_file", "", 0
+        if _is_cancelled(cancel_event):
+            raise _Cancelled
+        _emit(progress, "downloading", 0, 0, version=info.version)
+        req = urllib.request.Request(info.download_url, headers=_UA)
+        started = last_emit = last_tick = time.monotonic()
+        speed = 0.0
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            _emit(progress, "downloading", 0, total, version=info.version)
+            while True:
+                if _is_cancelled(cancel_event):
+                    raise _Cancelled
+                chunk = resp.read(_CHUNK)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                now = time.monotonic()
+                dt = now - last_tick
+                if dt > 0:
+                    instant = len(chunk) / dt
+                    speed = instant if speed == 0 else speed * 0.7 + instant * 0.3
+                last_tick = now
+                if now - last_emit >= _EMIT_INTERVAL or (total and downloaded >= total):
+                    eta = (total - downloaded) / speed if total and speed > 0 else None
+                    _emit(progress, "downloading", downloaded, total, speed,
+                          round(eta, 1) if eta is not None else None,
+                          version=info.version)
+                    last_emit = now
+        if total and downloaded < total:
+            raise IOError("short_read")
+        total = total or downloaded
+        _emit(progress, "downloading", downloaded, total, speed, 0.0,
+              version=info.version)
+        if _is_cancelled(cancel_event):
+            raise _Cancelled
+        _emit(progress, "verifying", downloaded, total, version=info.version)
+        if not verify_sha256(dest, expected):
+            dest.unlink(missing_ok=True)
+            _emit(progress, "failed", downloaded, total, version=info.version,
+                  reason="checksum_failed")
+            return None, "checksum_failed", "", total
+        return dest, "ok", "", total
+    except _Cancelled:
+        dest.unlink(missing_ok=True)
+        _emit(progress, "cancelled", downloaded, total, version=info.version,
+              reason="cancelled")
+        return None, "cancelled", "", total
+    except Exception as e:
+        dest.unlink(missing_ok=True)
+        _emit(progress, "failed", downloaded, total, version=info.version,
+              reason="download_failed")
+        return None, "download_failed", type(e).__name__, total
+
+
+def download_verified(info: UpdateInfo, dest_dir: Path,
+                      timeout: float = 120.0, progress=None,
+                      cancel_event=None) -> Path | None:
+    """下载 exe 并校验 SHA-256，通过返回路径；无校验地址/校验失败/下载失败/
+    用户取消一律删除残留并返回 None（拒绝替换）。要区分原因用 apply_update。"""
+    path, _reason, _detail, _total = _download_verified_detailed(
+        info, dest_dir, timeout=timeout, progress=progress,
+        cancel_event=cancel_event)
+    return path
+
+
+def make_backup_path(current_exe: Path, now: datetime | None = None) -> Path:
+    """备份命名：<exe名>.bak-ota-YYYYMMDD-HHMMSS，同秒冲突追加 -1/-2…"""
+    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    base = current_exe.with_name(f"{current_exe.name}.bak-ota-{stamp}")
+    cand, i = base, 1
+    while cand.exists():
+        cand = base.with_name(f"{base.name}-{i}")
+        i += 1
+    return cand
+
+
+def build_updater_script(current_exe: Path, new_exe: Path, backup_exe: Path) -> str:
+    """Windows 替换脚本：等主程序退出（最多约 60s）→备份→替换→启动；
+    备份失败重启旧版退出；替换失败用备份回滚并重启旧版。"""
+    # 每一步落日志到脚本同目录 jovqo-ota-updater.log：更新失败不再静默无痕
+    return f"""@echo off
+setlocal
+set "_log=%~dp0jovqo-ota-updater.log"
+echo [%date% %time%] ota updater start: {current_exe.name} >> "%_log%"
+set /a _tries=0
+:wait
+tasklist /FI "IMAGENAME eq {current_exe.name}" | find /I "{current_exe.name}" >nul || goto replace
+set /a _tries+=1
+if %_tries% GEQ 60 (echo [%date% %time%] timeout waiting for exit, gave up >> "%_log%" & exit /b 1)
+timeout /t 1 /nobreak >nul
+goto wait
+:replace
+copy /Y "{current_exe}" "{backup_exe}" >nul || (echo [%date% %time%] backup failed, restart old >> "%_log%" & start "" "{current_exe}" & exit /b 1)
+copy /Y "{new_exe}" "{current_exe}" >nul || (echo [%date% %time%] replace failed, rollback >> "%_log%" & copy /Y "{backup_exe}" "{current_exe}" >nul & start "" "{current_exe}" & exit /b 1)
+echo [%date% %time%] replaced ok, backup: {backup_exe.name} >> "%_log%"
+start "" "{current_exe}"
+del "{new_exe}" >nul 2>&1
+"""
+
+
+def _direct_replace(current_exe: Path, new_exe: Path, backup_exe: Path,
+                    replace_fn=None, progress=None, cancel_event=None,
+                    version: str = "", total: int = 0) -> dict:
+    """Python 内备份+替换+回滚（exe 未运行时可用；dummy 测试走这条）。
+    replace_fn 仅供测试注入替换失败。阶段事件：backup→installing→done/failed/cancelled。"""
+    _emit(progress, "backup", total, total, version=version)
+    shutil.copy2(current_exe, backup_exe)
+    if _is_cancelled(cancel_event):
+        _emit(progress, "cancelled", total, total, version=version,
+              reason="cancelled")
+        return {"status": "cancelled", "backup": str(backup_exe)}
+    _emit(progress, "installing", total, total, version=version)
+    try:
+        (replace_fn or (lambda s, d: shutil.copy2(s, d)))(new_exe, current_exe)
+    except Exception as e:
+        shutil.copy2(backup_exe, current_exe)  # 回滚
+        _emit(progress, "failed", total, total, version=version,
+              reason="rolled_back")
+        return {"status": "rolled_back", "backup": str(backup_exe),
+                "detail": type(e).__name__}
+    _emit(progress, "done", total, total, version=version)
+    return {"status": "updated", "backup": str(backup_exe)}
+
+
+def apply_update(info: UpdateInfo, current_exe: Path, current_version: str,
+                 confirmed: bool = False, dest_dir: Path | None = None,
+                 mode: str = "auto", launcher=None, replace_fn=None,
+                 timeout: float = 120.0, progress=None,
+                 cancel_event=None) -> dict:
+    """确认门入口。confirmed 不是 True → 直接拒绝（不联网、不动文件）。
+    mode: auto=Windows 走替换脚本（运行中 exe 无法自覆盖，脚本等退出后替换），
+          其它平台 direct；script=强制生成 .bat 交 launcher 启动（launcher 缺省
+          用 subprocess.Popen）；direct=Python 内备份替换回滚。
+    返回 status: refused(reason=not_confirmed|missing_sha256|not_newer|
+    bad_checksum_file|checksum_failed|download_failed|launcher_failed) |
+    cancelled | updated | rolled_back | scheduled。"""
+    if confirmed is not True:
+        _emit(progress, "failed", version=info.version, reason="not_confirmed")
+        return {"status": "refused", "reason": "not_confirmed"}
+    _emit(progress, "checking", version=info.version)
+    if not info.sha256_url:
+        _emit(progress, "failed", version=info.version, reason="missing_sha256")
+        return {"status": "refused", "reason": "missing_sha256"}
+    if not is_newer(info.version, current_version):
+        _emit(progress, "failed", version=info.version, reason="not_newer")
+        return {"status": "refused", "reason": "not_newer"}
+    if _is_cancelled(cancel_event):
+        _emit(progress, "cancelled", version=info.version, reason="cancelled")
+        return {"status": "cancelled", "reason": "cancelled"}
+    current_exe = Path(current_exe)
+    dest_dir = Path(dest_dir) if dest_dir else current_exe.parent
+    new_exe, reason, detail, total = _download_verified_detailed(
+        info, dest_dir, timeout=timeout, progress=progress,
+        cancel_event=cancel_event)
+    if new_exe is None:
+        if reason == "cancelled":
+            return {"status": "cancelled", "reason": "cancelled"}
+        return {"status": "refused", "reason": reason, "detail": detail}
+    if _is_cancelled(cancel_event):
+        new_exe.unlink(missing_ok=True)
+        _emit(progress, "cancelled", total, total, version=info.version,
+              reason="cancelled")
+        return {"status": "cancelled", "reason": "cancelled"}
+    backup_exe = make_backup_path(current_exe)
+    use_script = mode == "script" or (mode == "auto" and sys.platform == "win32")
+    if use_script:
+        # 脚本在主程序退出后才真正备份/替换；此处事件表示已进入该阶段，
+        # done 不在此发出（重启后由新版版本号确认）。
+        _emit(progress, "backup", total, total, version=info.version)
+        script = dest_dir / _SCRIPT_NAME
+        try:
+            script.write_text(build_updater_script(current_exe, new_exe, backup_exe),
+                              encoding="utf-8")
+            _emit(progress, "installing", total, total, version=info.version)
+            if launcher is not None:
+                launcher(script)
+            else:
+                import subprocess
+                subprocess.Popen(["cmd", "/c", str(script)],
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            _emit(progress, "failed", total, total, version=info.version,
+                  reason="launcher_failed")
+            return {"status": "refused", "reason": "launcher_failed",
+                    "detail": type(e).__name__}
+        return {"status": "scheduled", "backup": str(backup_exe),
+                "script": str(script), "version": info.version}
+    result = _direct_replace(current_exe, new_exe, backup_exe,
+                             replace_fn=replace_fn, progress=progress,
+                             cancel_event=cancel_event,
+                             version=info.version, total=total)
+    result["version"] = info.version
+    if result["status"] in ("updated", "cancelled"):
+        new_exe.unlink(missing_ok=True)
+    return result

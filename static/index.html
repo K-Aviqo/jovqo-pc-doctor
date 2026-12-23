@@ -1,0 +1,245 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JOVQO 电脑管家</title><link rel="icon" href="/icon.png">
+<style>
+*{box-sizing:border-box;margin:0}body{font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif;background:#0b1020;color:#e8ecf8;min-height:100vh}
+a{color:#8ab4ff}button{font:inherit;cursor:pointer;border:0;border-radius:10px;padding:9px 18px;background:linear-gradient(135deg,#4f6bff,#8b5cf6);color:#fff;transition:.2s}
+button:hover{transform:translateY(-1px);box-shadow:0 6px 20px #4f6bff55}button.ghost{background:#ffffff14;color:#e8ecf8}
+.layout{display:flex;min-height:100vh}
+aside{width:220px;background:#10162e;border-right:1px solid #ffffff14;padding:20px 14px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:11px;padding:4px 8px 18px}.brand img{width:42px;height:42px}
+.brand b{font-size:17px;letter-spacing:.5px}.brand small{display:block;color:#94a3c7;font-size:11px;margin-top:2px}
+nav button{display:flex;align-items:center;gap:11px;width:100%;background:none;color:#b9c4e4;text-align:left;padding:11px 12px;border-radius:10px;font-size:14px}
+nav button svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+nav button:hover{background:#ffffff0d;transform:none;box-shadow:none}
+nav button.on{background:linear-gradient(135deg,#4f6bff33,#8b5cf633);color:#fff}
+.foot{margin-top:auto;color:#7c89ad;font-size:12px;padding:8px;line-height:1.7}
+main{flex:1;padding:26px 30px;max-width:1180px}
+.page{display:none;animation:fade .35s ease}.page.on{display:block}
+@keyframes fade{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+h1{font-size:22px;margin-bottom:6px}.sub{color:#94a3c7;font-size:13px;margin-bottom:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+.card{background:#141b36;border:1px solid #ffffff12;border-radius:16px;padding:20px;transition:.2s}
+.card:hover{border-color:#4f6bff66}.card h3{font-size:14px;color:#aebadd;margin-bottom:12px;display:flex;gap:8px;align-items:center}
+.card h3 svg{width:17px;height:17px;stroke:#8ab4ff;fill:none;stroke-width:1.8;stroke-linecap:round}
+.big{font-size:30px;font-weight:700}.row{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #ffffff0a;font-size:13.5px}
+.row span:first-child{color:#94a3c7}.bar{height:8px;background:#ffffff14;border-radius:99px;overflow:hidden;margin-top:8px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,#4f6bff,#8b5cf6);border-radius:99px;transition:width .8s ease}
+.hero{display:flex;gap:28px;align-items:center;background:linear-gradient(135deg,#16204a,#241a4d);border:1px solid #4f6bff44;border-radius:20px;padding:28px;margin-bottom:18px;flex-wrap:wrap}
+.ring{position:relative;width:150px;height:150px;flex:none}.ring svg{transform:rotate(-90deg)}
+.ring .num{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.ring .num b{font-size:42px}.ring .num small{color:#94a3c7}
+.pill{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;background:#22c55e22;color:#4ade80}
+.pill.bad{background:#ef444422;color:#f87171}
+#toast{position:fixed;bottom:24px;left:50%;transform:translate(-50%,80px);background:#1c2547;border:1px solid #4f6bff66;padding:12px 22px;border-radius:12px;transition:.35s;z-index:9;max-width:90vw}
+#toast.show{transform:translate(-50%,0)}
+.modal{position:fixed;inset:0;background:#000a;display:none;align-items:center;justify-content:center;z-index:10}
+.modal.on{display:flex}.modal .box{background:#161e3d;border-radius:18px;padding:26px;width:min(430px,92vw);animation:fade .25s}
+.spin{width:18px;height:18px;border:2.5px solid #ffffff33;border-top-color:#fff;border-radius:50%;animation:sp .7s linear infinite;display:inline-block;vertical-align:-3px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.lang{margin-left:auto}.top{display:flex;align-items:center}
+@media(max-width:760px){aside{width:64px;padding:14px 8px}.brand b,.brand small,nav button span,.foot{display:none}main{padding:18px}}
+</style></head><body>
+<div class="layout">
+<aside>
+ <div class="brand"><img src="/icon.png" alt="JOVQO"><div><b>JOVQO</b><small data-zh="电脑管家" data-en="PC Doctor">电脑管家</small></div></div>
+ <nav id="nav"></nav>
+ <div class="foot">© 2026 JOVQO<br><span data-zh="零遥测 · 本地检测" data-en="Zero telemetry · Local only">零遥测 · 本地检测</span><br>v<span id="ver">1.0.1</span></div>
+</aside>
+<main>
+ <div class="top"><div><h1 id="title"></h1><div class="sub" id="subtitle"></div></div>
+ <button class="ghost lang" id="langBtn">EN</button></div>
+ <section class="page" id="p-health"></section>
+ <section class="page" id="p-hardware"></section>
+ <section class="page" id="p-drivers"></section>
+ <section class="page" id="p-optimize"></section>
+ <section class="page" id="p-clean"></section>
+ <section class="page" id="p-network"></section>
+ <section class="page" id="p-repair"></section>
+ <section class="page" id="p-disk"></section>
+ <section class="page" id="p-privacy"></section>
+ <section class="page" id="p-backup"></section>
+ <section class="page" id="p-settings"></section>
+</main></div>
+<div id="toast"></div>
+<div class="modal" id="modal"><div class="box"><h3 id="mTitle" style="margin-bottom:12px"></h3>
+<p id="mBody" style="color:#b9c4e4;font-size:14px;line-height:1.7;margin-bottom:20px"></p>
+<div style="display:flex;gap:10px;justify-content:flex-end"><button class="ghost" id="mCancel">取消</button><button id="mOk">确认执行</button></div></div></div>
+<script>
+const ICONS={
+health:'<path d="M12 21s-7-4.6-9.5-9A5.5 5.5 0 0 1 12 6a5.5 5.5 0 0 1 9.5 6C19 16.4 12 21 12 21z"/><path d="M4 12h4l2-3 3 6 2-3h5"/>',
+hardware:'<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+drivers:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.2 2.2M16.9 16.9l2.2 2.2M19.1 4.9l-2.2 2.2M7.1 16.9l-2.2 2.2"/>',
+optimize:'<path d="M13 2L4.5 13.5H11L9.5 22 19 10h-6.5z"/>',
+clean:'<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
+network:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.7 2.6 4 5.7 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.7-4-9s1.3-6.4 4-9z"/>',
+repair:'<path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3z"/>',
+disk:'<ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
+privacy:'<path d="M12 3l7 3v6c0 4.5-3 7.7-7 9-4-1.3-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/>',
+backup:'<path d="M3 12a9 9 0 1 0 3-6.7M3 4v5h5"/><path d="M12 8v4l3 2"/>',
+settings:'<circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/>'};
+const PAGES=[["health","健康检测","Health"],["hardware","硬件信息","Hardware"],["drivers","驱动管理","Drivers"],
+["optimize","系统优化","Optimize"],["clean","垃圾清理","Cleanup"],["network","网络修复","Network"],
+["repair","系统修复","Repair"],["disk","磁盘健康","Disk"],["privacy","隐私保护","Privacy"],
+["backup","备份还原","Backup"],["settings","设置与更新","Settings & OTA"]];
+let lang=localStorage.getItem("jovqo-lang")||"zh", cur="health";
+const $=s=>document.querySelector(s), fmt=b=>b==null?"—":b>1e9?(b/1e9).toFixed(2)+" GB":b>1e6?(b/1e6).toFixed(1)+" MB":Math.round(b/1e3)+" KB";
+const t=(zh,en)=>lang==="zh"?zh:en;
+function toast(m){const e=$("#toast");e.textContent=m;e.classList.add("show");setTimeout(()=>e.classList.remove("show"),3400)}
+function confirmBox(title,body){return new Promise(res=>{$("#mTitle").textContent=title;$("#mBody").textContent=body;
+ $("#modal").classList.add("on");$("#mOk").onclick=()=>{$("#modal").classList.remove("on");res(true)};
+ $("#mCancel").onclick=()=>{$("#modal").classList.remove("on");res(false)}})}
+async function api(p,opt){const r=await fetch(p,opt);return r.json()}
+async function act(action,title,body){if(!await confirmBox(title,body))return;
+ const r=await api("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify({action,confirm:true})});
+ toast(r.ok?t("执行完成","Done")+(r.freed_bytes?` · ${fmt(r.freed_bytes)}`:""):(r.error||t("未执行","Not run")));load(cur)}
+function nav(){ $("#nav").innerHTML=PAGES.map(([id,zh,en])=>
+ `<button data-id="${id}" class="${id===cur?'on':''}"><svg viewBox="0 0 24 24">${ICONS[id]}</svg><span>${t(zh,en)}</span></button>`).join("");
+ document.querySelectorAll("#nav button").forEach(b=>b.onclick=()=>{cur=b.dataset.id;nav();load(cur)});
+ const p=PAGES.find(x=>x[0]===cur);$("#title").textContent=t(p[1],p[2]);
+ $("#subtitle").textContent=t("本地检测 · 不上传任何硬件信息","Local checks · nothing uploaded");
+ document.querySelectorAll("[data-zh]").forEach(e=>e.textContent=t(e.dataset.zh,e.dataset.en));
+ $("#langBtn").textContent=lang==="zh"?"EN":"中文";}
+$("#langBtn").onclick=()=>{lang=lang==="zh"?"en":"zh";localStorage.setItem("jovqo-lang",lang);nav();load(cur)};
+const card=(icon,title,body)=>`<div class="card"><h3><svg viewBox="0 0 24 24">${ICONS[icon]}</svg>${title}</h3>${body}</div>`;
+const row=(k,v)=>`<div class="row"><span>${k}</span><span>${v??"—"}</span></div>`;
+const loading=id=>{$("#p-"+id).innerHTML=`<div class="card"><span class="spin"></span> ${t("检测中…","Scanning…")}</div>`};
+
+
+// OTA 进度：阶段 检查→下载→校验→备份→安装→完成；百分比/大小/速度/剩余/取消/后台
+const OTA_STAGES=[["checking","检查","Check"],["downloading","下载","Download"],
+["verifying","校验","Verify"],["backup","备份","Backup"],["installing","安装","Install"],
+["done","完成","Done"]];
+let otaTimer=null;
+const etaFmt=s=>s==null?"—":String(Math.floor(s/60)).padStart(2,"0")+":"+String(Math.floor(s%60)).padStart(2,"0");
+function renderOta(p){const box=$("#otaProgress");if(!box)return;
+ const stage=p.stage||"idle";
+ const steps=OTA_STAGES.map(([k,zh,en])=>k===stage?`【${t(zh,en)}】`:t(zh,en)).join(" → ")
+  +(stage==="failed"?" → 【"+t("失败","Failed")+"】":stage==="cancelled"?" → 【"+t("已取消","Cancelled")+"】":"");
+ const pct=p.percent==null?"…":p.percent.toFixed(1)+"%";
+ const barW=p.percent==null?0:p.percent;
+ let msg="";
+ if(!p.running&&p.result){const r=p.result;
+  if(r.status==="updated")msg=t(`已更新到 v${r.version}，重启后生效`,`Updated to v${r.version}; restart to apply`);
+  else if(r.status==="scheduled")msg=t("校验通过，正在重启完成更新…","Verified; restarting to finish…");
+  else if(r.status==="cancelled")msg=t("已取消更新，未替换，当前版本不受影响","Cancelled; nothing was replaced");
+  else if(r.reason==="checksum_failed")msg=t("SHA-256 校验失败，已拒绝替换","SHA-256 verification failed; refused");
+  else if(r.reason==="dev_mode")msg=t("开发模式下不执行 OTA 替换，请使用打包版","OTA replacement is disabled in development mode");
+  else if(r.status==="latest")msg=t("已是最新版本","Up to date");
+  else if(r.status==="no_release")msg=t("暂无发布版本","No release published yet");
+  else msg=t("更新未执行，当前版本不受影响","Not applied; current version untouched");}
+ box.innerHTML=`<div style="color:#94a3c7;font-size:12.5px;margin:14px 0 8px">${steps}</div>
+ <div class="big">${pct}</div>
+ <div class="bar" style="height:12px"><i style="width:${barW}%"></i></div>
+ <div class="row"><span>${t("阶段","Stage")}</span><span>${(OTA_STAGES.find(x=>x[0]===stage)||[stage,stage,stage])[lang==="zh"?1:2]}</span></div>
+ <div class="row"><span>${t("已下载","Downloaded")}</span><span>${fmt(p.downloaded)} / ${p.total?fmt(p.total):"—"}</span></div>
+ <div class="row"><span>${t("速度","Speed")}</span><span>${fmt(p.speed_bps)}/s</span></div>
+ <div class="row"><span>${t("剩余","Remaining")}</span><span>${etaFmt(p.eta_sec)}</span></div>
+ ${msg?`<p style="margin-top:12px;line-height:1.7">${msg}</p>`:""}
+ ${p.running?`<div style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap">
+  <button class="ghost" onclick="otaBackground()">${t("后台下载","Download in background")}</button>
+  <button onclick="otaCancel()" ${["backup","installing","done"].includes(stage)?"disabled":""}>${t("取消更新","Cancel update")}</button></div>`:""}`;}
+async function otaPoll(){try{const p=await api("/api/ota/progress");renderOta(p);
+ if(!p.running&&otaTimer){clearInterval(otaTimer);otaTimer=null}}catch(e){}}
+function otaWatch(){if(otaTimer)clearInterval(otaTimer);otaPoll();otaTimer=setInterval(otaPoll,500)}
+async function otaStart(){if(!await confirmBox(t("软件更新","Software update"),
+  t("确认后将下载更新包并校验 SHA-256，校验通过才备份当前版本并替换，替换失败自动回滚。",
+    "The package will be downloaded and SHA-256 verified; only then is the current version backed up and replaced, with automatic rollback on failure.")))return;
+ const r=await api("/api/ota/apply",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({confirm:true})});
+ if(r.ok||r.error==="already_running")otaWatch();else toast(r.error||t("未执行","Not run"))}
+async function otaCancel(){await api("/api/ota/cancel",{method:"POST",
+ headers:{"Content-Type":"application/json"},body:"{}"});otaPoll()}
+function otaBackground(){if(otaTimer){clearInterval(otaTimer);otaTimer=null}
+ const box=$("#otaProgress");if(box)box.innerHTML=
+  `<p style="color:#aebadd;font-size:13px;margin-top:12px">${t("正在后台下载，回到本页可查看进度。","Downloading in background; return here to see progress.")}</p>
+   <button class="ghost" style="margin-top:10px" onclick="otaWatch()">${t("查看进度","View progress")}</button>`}
+
+async function load(id){
+ document.querySelectorAll(".page").forEach(e=>e.classList.remove("on"));
+ $("#p-"+id).classList.add("on");loading(id);
+ try{
+ if(id==="health"){const s=await api("/api/scan");const c=2*Math.PI*64;
+  $("#p-health").innerHTML=`<div class="hero"><div class="ring"><svg width="150" height="150">
+   <circle cx="75" cy="75" r="64" stroke="#ffffff18" stroke-width="11" fill="none"/>
+   <circle cx="75" cy="75" r="64" stroke="url(#g)" stroke-width="11" fill="none" stroke-linecap="round"
+    stroke-dasharray="${c}" stroke-dashoffset="${c}" style="transition:stroke-dashoffset 1.1s ease" id="ringArc"/>
+   <defs><linearGradient id="g"><stop offset="0" stop-color="#4f6bff"/><stop offset="1" stop-color="#8b5cf6"/></linearGradient></defs></svg>
+   <div class="num"><b id="scoreNum">0</b><small>${t("健康分","Health score")}</small></div></div>
+   <div style="flex:1;min-width:240px"><h2 style="margin-bottom:8px">${s.score>=90?t("状态良好","Good condition"):s.score>=70?t("有可优化项","Improvements available"):t("需要处理","Needs attention")}</h2>
+   <p style="color:#aebadd;font-size:13.5px;line-height:1.8">${s.deductions.length?s.deductions.map(d=>`${d.item} −${d.points}（${d.reason}）`).join("；"):t("无扣分项，分数逐条可查，不做假分数。","No deductions; every point is itemised.")}</p>
+   <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap">
+   <button onclick="load('health')">${t("重新检测","Rescan")}</button>
+   <button class="ghost" onclick="location.href='/api/report'">${t("导出报告","Export report")}</button></div></div></div>
+   <div class="grid">${s.checks.map(ch=>card("health",ch.name,
+     `<span class="pill ${ch.ok?'':'bad'}">${ch.ok?t("正常","OK"):t("异常","Issue")}</span><div style="margin-top:10px;color:#aebadd;font-size:13.5px">${ch.detail}</div>`)).join("")}</div>`;
+  requestAnimationFrame(()=>{$("#ringArc").style.strokeDashoffset=c*(1-s.score/100);
+   let n=0;const iv=setInterval(()=>{n+=Math.ceil(s.score/28);if(n>=s.score){n=s.score;clearInterval(iv)}$("#scoreNum").textContent=n},30)});}
+ else if(id==="hardware"){const h=await api("/api/system");$("#ver").textContent=h.version;
+  const mp=h.memory.total?Math.round(h.memory.used/h.memory.total*100):0;
+  $("#p-hardware").innerHTML=`<div class="grid">
+   ${card("hardware","CPU",row(t("型号","Model"),h.cpu)+row(t("核心","Cores"),h.cpu_cores)+row(t("负载","Load"),h.cpu_load==null?"—":h.cpu_load+"%")+row(t("温度","Temp"),h.temperature))}
+   ${card("hardware",t("内存","Memory"),`<div class="big">${mp}%</div><div class="bar"><i style="width:${mp}%"></i></div>`+row(t("已用/总计","Used/Total"),fmt(h.memory.used)+" / "+fmt(h.memory.total)))}
+   ${card("hardware",t("主板 / 显卡","Board / GPU"),row(t("主板","Board"),h.board)+row(t("显卡","GPU"),h.gpu)+row(t("显示器","Display"),h.display)+row(t("电池","Battery"),h.battery))}
+   ${card("settings",t("系统","System"),row(t("操作系统","OS"),h.os)+row(t("架构","Arch"),h.arch)+row(t("主机名","Host"),h.hostname)+row(t("运行时间","Uptime"),h.uptime_sec?Math.floor(h.uptime_sec/3600)+" h":"—"))}
+   ${h.disks.map(d=>card("disk",t("磁盘 ","Disk ")+d.mount,`<div class="big">${d.percent}%</div><div class="bar"><i style="width:${d.percent}%"></i></div>`+row(t("已用/总计","Used/Total"),fmt(d.used)+" / "+fmt(d.total))+row(t("可用","Free"),fmt(d.free)))).join("")}
+  </div>`}
+ else if(id==="drivers"){const d=await api("/api/drivers");
+  $("#p-drivers").innerHTML=`<div class="grid">${card("drivers",t("问题设备","Problem devices"),
+   d.problem_devices.length?d.problem_devices.map(x=>row(x.Name,"代码 "+x.ConfigManagerErrorCode)).join("")
+   :`<span class="pill">${t("未发现问题设备","No problem devices")}</span>`)}
+   ${card("privacy",t("驱动来源","Driver source"),`<p style="color:#aebadd;font-size:13.5px;line-height:1.8">${d.note}</p>`)}</div>`}
+ else if(id==="optimize"){const s=await api("/api/startup");
+  $("#p-optimize").innerHTML=`<div class="grid">${card("optimize",t("开机启动项","Startup items"),
+   s.items.length?s.items.map(x=>row(x.Name,x.Location||"")).join("")
+   :`<p style="color:#aebadd;font-size:13.5px">${t("本平台无 Windows 启动项，或未检测到。禁用前逐项确认，可一键恢复。","No Windows startup items here. Changes are confirmed item by item and reversible.")}</p>`)}
+   ${card("optimize",t("优化原则","Principles"),`<p style="color:#aebadd;font-size:13.5px;line-height:1.9">${t("不做激进注册表清理；启动项/服务项逐项列明、确认后禁用、可撤销；电源计划与视觉效果档位在 Windows 版提供。","No aggressive registry cleaning; every change is listed, confirmed and reversible.")}</p>`)}</div>`}
+ else if(id==="clean"){const j=await api("/api/junk");
+  $("#p-clean").innerHTML=`<div class="hero"><div><div class="big">${fmt(j.total)}</div>
+   <p style="color:#aebadd;margin:8px 0 16px">${t("可清理临时文件（不碰个人文件、不碰当天文件）","Cleanable temp files (personal and today's files untouched)")}</p>
+   <button onclick="act('clean_junk','${t("清理临时文件","Clean temp files")}','${t("只删除白名单临时目录中 1 天前的文件，确认执行？","Delete whitelisted temp files older than 1 day?")}')">${t("一键清理","Clean now")}</button></div></div>
+   <div class="grid">${j.categories.map(c=>card("clean",c.name,row(t("大小","Size"),fmt(c.size))+row(t("文件数","Files"),c.files+(c.capped?"+":"")))).join("")}</div>`}
+ else if(id==="network"){const n=await api("/api/network");
+  $("#p-network").innerHTML=`<div class="grid">${card("network",t("连通诊断","Connectivity"),
+   row("DNS",n.dns_ok?`<span class="pill">${n.dns_ms} ms</span>`:`<span class="pill bad">${t("解析失败","Failed")}</span>`)+
+   row(t("代理残留","Proxy residue"),Object.keys(n.proxy_env).length?Object.keys(n.proxy_env).join(", "):t("无","None")))}
+   ${card("repair",t("修复工具","Repair tools"),`<div style="display:flex;gap:10px;flex-wrap:wrap">
+    <button onclick="act('flush_dns','DNS','${t("刷新 DNS 缓存？","Flush DNS cache?")}')">${t("刷新 DNS","Flush DNS")}</button>
+    <button class="ghost" onclick="act('winsock_reset','Winsock','${t("重置 Winsock 需管理员权限且可能需重启，确认？","Winsock reset needs admin and may need a restart. Continue?")}')">${t("Winsock 重置","Reset Winsock")}</button></div>`)}</div>`}
+ else if(id==="repair"){
+  $("#p-repair").innerHTML=`<div class="grid">${card("repair",t("系统完整性","System integrity"),
+   `<p style="color:#aebadd;font-size:13.5px;line-height:1.8;margin-bottom:14px">${t("SFC / DISM 检查系统文件，蓝屏日志查看。需管理员权限，不假装已修复。","SFC/DISM integrity checks and crash-log review. Admin required; no fake fixes.")}</p>
+    <button onclick="act('sfc_scan','SFC','${t("运行 sfc /scannow（需管理员）？","Run sfc /scannow (admin)?")}')">${t("运行 SFC 检查","Run SFC")}</button>`)}</div>`}
+ else if(id==="disk"){const d=await api("/api/disk");
+  $("#p-disk").innerHTML=`<div class="grid">${d.disks.map(x=>card("disk",x.mount,
+   `<div class="big">${x.percent}%</div><div class="bar"><i style="width:${x.percent}%"></i></div>`+row(t("可用","Free"),fmt(x.free)))).join("")}
+   ${card("disk",t("大文件（>50MB）","Large files"),d.large_files.length?d.large_files.map(f=>row(f.path.split("/").pop(),fmt(f.size))).join(""):t("未发现","None found"))}
+   ${card("privacy","SMART",`<p style="color:#aebadd;font-size:13.5px;line-height:1.8">${t("SMART 健康度在 Windows 版读取硬盘自检数据；读不到明示，不编造。","SMART data is read on Windows; unavailable data is stated, never invented.")}</p>`)}</div>`}
+ else if(id==="privacy"){const p=await api("/api/privacy");
+  $("#p-privacy").innerHTML=`<div class="grid">${card("privacy",t("权限与遥测","Permissions & telemetry"),
+   row(t("摄像头","Camera"),p.camera)+row(t("麦克风","Microphone"),p.mic)+row(t("广告 ID","Advertising ID"),p.adid??"—")+
+   (p.note?`<p style="color:#aebadd;font-size:13px;margin-top:10px">${p.note}</p>`:""))}
+   ${card("privacy",t("本软件","This app"),`<p style="color:#aebadd;font-size:13.5px;line-height:1.8">${t("零遥测，检测全在本机，不上传硬件信息。","Zero telemetry; all checks run locally.")}</p>`)}</div>`}
+ else if(id==="backup"){const l=await api("/api/log");
+  $("#p-backup").innerHTML=`<div class="grid">${card("backup",t("还原点","Restore point"),
+   `<p style="color:#aebadd;font-size:13.5px;line-height:1.8;margin-bottom:14px">${t("修复前创建还原点，操作全程留日志，可撤销。","Create a restore point before repairs; every action is logged.")}</p>
+    <button onclick="act('create_restore_point','${t("创建还原点","Create restore point")}','${t("确认创建？","Continue?")}')">${t("创建还原点","Create")}</button>`)}
+   ${card("backup",t("操作日志","Action log"),l.entries.length?l.entries.slice(-8).map(e=>{try{const o=JSON.parse(e);return row(new Date(o.ts*1000).toLocaleString(),o.action)}catch{return ""}}).join(""):t("暂无操作","No actions yet"))}</div>`}
+ else if(id==="settings"){
+  $("#p-settings").innerHTML=`<div class="grid">${card("settings",t("软件更新（OTA）","Software update (OTA)"),
+   `<div id="otaBox"><span class="spin"></span> ${t("检查更新中…","Checking…")}</div><div id="otaProgress"></div>`)}
+   ${card("settings",t("关于","About"),row(t("产品","Product"),"JOVQO "+t("电脑管家","PC Doctor"))+row(t("版本","Version"),$("#ver").textContent)+row(t("作者","Author"),"JOVQO")+row(t("遥测","Telemetry"),t("零遥测","None")))}</div>`;
+  const o=await api("/api/ota/check");const box=$("#otaBox");$("#ver").textContent=o.current;
+  if(o.status==="update")box.innerHTML=`<p style="line-height:1.8">${t("发现新版本","New version")} <b>v${o.update.version}</b></p>
+   <p style="color:#aebadd;font-size:13px;margin:8px 0 14px">${t("下载后校验 SHA-256，校验通过才替换，失败自动回滚。","SHA-256 verified before replacing; auto-rollback on failure.")}</p>
+   <button onclick="otaStart()">${t("下载并更新","Download & update")}</button>`;
+  else if(o.status==="latest")box.innerHTML=`<span class="pill">${t("已是最新版本","Up to date")}</span> v${o.current}`;
+  else if(o.status==="no_release")box.innerHTML=`<span class="pill">${t("当前版本","Current")} v${o.current}</span><p style="color:#aebadd;font-size:13px;margin-top:10px">${t("更新通道已就绪，官方发布新版后这里自动提示。","Update channel ready; new releases will appear here.")}</p>`;
+  else box.innerHTML=`<span class="pill bad">${t("检查失败，稍后重试","Check failed, retry later")}</span>`;
+  const prog=await api("/api/ota/progress");
+  if(prog.running)otaWatch();else if(prog.result)renderOta(prog);}
+ }catch(e){$("#p-"+id).innerHTML=`<div class="card">${t("检测失败：","Failed: ")}${e.message}</div>`}
+}
+nav();load("health");
+</script></body></html>

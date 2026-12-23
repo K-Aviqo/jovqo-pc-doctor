@@ -1,0 +1,28 @@
+name: Release (OTA)
+# Push tag vX.Y.Z -> CI builds asset + same-name .sha256 -> GitHub Release.
+# Clients update via OTA with progress bar; no building on a personal PC.
+on:
+  push: {tags: ["v*"]}
+  workflow_dispatch:
+    inputs: {tag: {description: "Existing tag, e.g. v1.0.1", required: true}}
+permissions: {contents: write}
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults: {run: {working-directory: .}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ inputs.tag || github.ref }}"}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11"}
+      - run: pip install pyinstaller
+      - shell: pwsh
+        run: |
+          $tag="${{ inputs.tag || github.ref_name }}"; $v=$tag.TrimStart("v")
+          if ((Get-Content app.py -Raw) -notmatch "VERSION\s*=\s*`"$v`"") { throw "version mismatch $tag" }
+          pyinstaller --onefile --noconsole --name "JOVQO-PCDoctor" --icon icon.ico --add-data "static;static" app.py --clean --noconfirm
+          $a="jovqo-pc-doctor-windows-$tag.exe"; Copy-Item "dist/JOVQO-PCDoctor.exe" $a
+          $h=(Get-FileHash $a -Algorithm SHA256).Hash.ToLower(); "$h  $a" | Out-File -Encoding ascii "$a.sha256"
+          gh release view $tag 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $tag --title "JOVQO PC Doctor $tag" --generate-notes }
+          gh release upload $tag $a "$a.sha256" --clobber
+        env: {GH_TOKEN: "${{ github.token }}"}
