@@ -1,0 +1,46 @@
+name: Sync import
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync source zip into main
+        run: |
+          set -euo pipefail
+          ZIP="jovqo-pc-doctor-sync.zip"
+          test -f "$ZIP"
+          cp .github/workflows/release.yml /tmp/release.yml.bak 2>/dev/null || true
+          rm -rf /tmp/sync-src && mkdir -p /tmp/sync-src
+          unzip -q "$ZIP" -d /tmp/sync-src
+          rm -rf /tmp/sync-src/__MACOSX
+          SRC=/tmp/sync-src
+          COUNT=$(find "$SRC" -mindepth 1 -maxdepth 1 | wc -l)
+          if [ "$COUNT" -eq 1 ]; then
+            ONLY=$(find "$SRC" -mindepth 1 -maxdepth 1)
+            if [ -d "$ONLY" ]; then SRC="$ONLY"; fi
+          fi
+          rm -rf "$SRC/.git" "$SRC/__MACOSX"
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a "$SRC"/. .
+          rm -f "$ZIP"
+          if [ ! -f .github/workflows/release.yml ] && [ -f /tmp/release.yml.bak ]; then
+            mkdir -p .github/workflows
+            cp /tmp/release.yml.bak .github/workflows/release.yml
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then
+            echo "No changes to sync"
+          else
+            git commit -m "sync: 同步源码 v1.0.1"
+            git push
+          fi
